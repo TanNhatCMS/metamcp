@@ -7,6 +7,8 @@ import {
 } from "@repo/zod-types";
 import { z } from "zod";
 
+import { clientSafeMessage } from "@/lib/client-safe-error";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import { mcpServersRepository, toolsRepository } from "../db/repositories";
@@ -60,7 +62,10 @@ export const toolsImplementations = {
         message: "Tools retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching tools by MCP server UUID:", error);
+      logger.error(
+        "Error fetching tools by MCP server UUID:",
+        describeDbError(error),
+      );
       return {
         success: false as const,
         data: [],
@@ -100,11 +105,11 @@ export const toolsImplementations = {
         message: `Successfully saved ${results.length} tools`,
       };
     } catch (error) {
-      logger.error("Error saving tools to database:", error);
+      logger.error("Error saving tools to database:", describeDbError(error));
       return {
         success: false as const,
         count: 0,
-        error: error instanceof Error ? error.message : "Internal server error",
+        error: clientSafeMessage(error),
       };
     }
   },
@@ -179,11 +184,11 @@ export const toolsImplementations = {
       // shares this cache, with "unchanged, skipped" although nothing was
       // written.
       toolsSyncCache.clear(input.mcpServerUuid);
-      console.error("Error syncing tools to database:", error);
+      console.error("Error syncing tools to database:", describeDbError(error));
       return {
         success: false as const,
         count: 0,
-        error: error instanceof Error ? error.message : "Internal server error",
+        error: clientSafeMessage(error),
       };
     }
   },

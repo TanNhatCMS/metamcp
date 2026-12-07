@@ -16,6 +16,10 @@ import {
   protectedProcedure,
   router,
 } from "../../trpc";
+import {
+  type TopologyRemovalImplementations,
+  topologyRemovalProcedures,
+} from "./topology-removal";
 
 // Define the endpoints router with procedure definitions
 // The actual implementation will be provided by the backend
@@ -51,9 +55,13 @@ export const createEndpointsRouter = (
       userId: string,
       actor: AuditActor,
     ) => Promise<z.infer<typeof UpdateEndpointResponseSchema>>;
-  },
+  } & TopologyRemovalImplementations,
 ) => {
   return router({
+    // Leaf-only removal by an admin or the operator key (see
+    // ./topology-removal); the broad `delete` below stays human-only.
+    ...topologyRemovalProcedures(implementations),
+
     // Protected: List all endpoints
     list: protectedProcedure
       .output(ListEndpointsResponseSchema)
@@ -74,7 +82,7 @@ export const createEndpointsRouter = (
 
     // Protected: Get single endpoint by UUID
     get: protectedProcedure
-      .input(z.object({ uuid: z.string() }))
+      .input(z.object({ uuid: z.string().uuid() }))
       .output(GetEndpointResponseSchema)
       .query(async ({ input, ctx }) => {
         return await implementations.get(input, ctx.user.id);
@@ -94,7 +102,7 @@ export const createEndpointsRouter = (
 
     // Admin only: Delete endpoint
     delete: adminProcedure
-      .input(z.object({ uuid: z.string() }))
+      .input(z.object({ uuid: z.string().uuid() }))
       .output(DeleteEndpointResponseSchema)
       .mutation(async ({ input, ctx }) => {
         return await implementations.delete(

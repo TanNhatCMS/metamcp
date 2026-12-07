@@ -1,4 +1,5 @@
-import { randomUUID } from "crypto";
+import { isOAuthClientApproved } from "@repo/zod-types";
+import { createHash, randomUUID } from "crypto";
 import express from "express";
 
 import { CREDENTIAL_NOT_PERMITTED_MESSAGE } from "@/lib/api-key-ip-policy";
@@ -7,22 +8,31 @@ import {
   credentialFingerprint,
   emit,
 } from "@/lib/audit/audit-emitter";
+import { firstExpiredTokenSighting } from "@/lib/audit/expired-token-gate";
 import {
   authRateLimiter,
   getPublicOAuthRateLimitIdentifier,
 } from "@/lib/auth-rate-limiter";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import { oauthRepository, usersRepository } from "../../db/repositories";
+import type {
+  OAuthDbExecutor,
+  OAuthTx,
+} from "../../db/repositories/oauth-user-lock";
+import { isCimdRowBlocked } from "./cimd-config";
+import { CLIENT_NOT_APPROVED_ERROR } from "./client-not-approved-page";
 import { requireIntrospectionCredential } from "./introspection-auth";
 import {
   generateSecureAccessToken,
   generateSecureRefreshToken,
+  oauthRouterOptions,
   rateLimitToken,
   verifyClientSecret,
 } from "./utils";
 
-const tokenRouter = express.Router();
+const tokenRouter = express.Router(oauthRouterOptions);
 
 // Umbrella fork: TTLs are env-var configurable. Defaults are tuned for max
 // connectivity from clients that lack revoke-friendly UX (e.g. Claude.ai
@@ -100,6 +110,77 @@ export function resolveRefreshClientAuthMode(): RefreshClientAuthMode {
 logger.info(
   `[oauth] refresh grant client auth: ${OAUTH_REFRESH_CLIENT_AUTH_ENV}=${resolveRefreshClientAuthMode()}`,
 );
+
+/**
+ * What the token endpoint does when an authorization code is presented a second
+ * time. RFC 6749 section 4.1.2: an authorization server MUST deny a reused code
+ * and SHOULD revoke the tokens previously issued from it. Denial was already
+ * true (redeeming a code deletes it), but the delete also erased the only
+ * record of which tokens the code produced, so a replay left whoever redeemed
+ * it first logged in and unrecorded. Migration 0045 keeps a short-lived record
+ * of each redeemed code (the "spent code") so a replay can be recognised.
+ *
+ * - `log` (default): a replay that proves possession of the original exchange
+ *   (same client, same redirect, a verifier matching the code's challenge, and
+ *   the client secret for a confidential client) is audited with how many
+ *   tokens of the family were live, and nothing is revoked. Whether a real
+ *   client ever submits the same code twice after receiving tokens is not
+ *   known, and revoking its session would be the visible cost of guessing
+ *   wrong, so this phase measures first.
+ * - `revoke`: the same validated replay also revokes the whole token family
+ *   (the existing refresh-token family revoke). Switched on deliberately,
+ *   after a baseline window with no audited replay from a known client.
+ * - `off`: the feature does nothing. No record is written, read or consumed
+ *   and no audit row is written, so a broken or missing table cannot affect a
+ *   login. This is the full rollback.
+ *
+ * The wire answer to a replay is the unchanged invalid_grant in every mode.
+ * Read per call, like resolveRefreshClientAuthMode, so a test can switch modes
+ * inside one file and the value in effect is the value in the env.
+ */
+export const OAUTH_CODE_REPLAY_ENV = "OAUTH_CODE_REPLAY";
+
+export type CodeReplayMode = "revoke" | "log" | "off";
+
+export function resolveCodeReplayMode(): CodeReplayMode {
+  const raw = process.env[OAUTH_CODE_REPLAY_ENV];
+  if (raw === undefined || raw.trim() === "") {
+    return "log";
+  }
+  const value = raw.trim().toLowerCase();
+  if (value === "revoke" || value === "log" || value === "off") {
+    return value;
+  }
+  // An unrecognised value falls back to `log`, never `revoke`: a typo must not
+  // switch on session revocation, and never `off`, which would silently drop
+  // the audit trail. The warning names the value so the operator can see the
+  // setting did not take.
+  logger.warn(
+    `[oauth] ${OAUTH_CODE_REPLAY_ENV}=${JSON.stringify(raw.slice(0, 40))} is not "revoke", "log" or "off"; using log`,
+  );
+  return "log";
+}
+
+logger.info(
+  `[oauth] authorization code replay: ${OAUTH_CODE_REPLAY_ENV}=${resolveCodeReplayMode()}`,
+);
+
+// How long past the code's own expiry its spent-code record stays actionable.
+// It covers a redemption that waits on the user lock past the code's expiry
+// and clock skew between the instants the code and the record are judged, so
+// a replay that arrives just after the code lapsed is still recognised. Short
+// on purpose: the record exists to catch a prompt replay, and a longer window
+// only grows the table.
+export const SPENT_CODE_MARGIN_MS = 5 * 60 * 1000;
+
+/**
+ * The PKCE S256 transform: BASE64URL(SHA-256(ASCII(code_verifier))), RFC 7636
+ * section 4.2. One implementation for the redemption check and the replay
+ * check, so the two cannot disagree about what a verifier proves.
+ */
+export function s256Challenge(verifier: string): string {
+  return createHash("sha256").update(verifier).digest("base64url");
+}
 
 // Umbrella fork: success-path grant observability. Until now the token endpoint
 // logged only FAILURES, so nothing in `app.log` distinguished "the connector
@@ -241,26 +322,34 @@ async function issueTokenPair(
   clientId: string,
   userId: string,
   scope: string,
-  familyId: string = randomUUID(),
+  familyId: string,
+  // Both grants pass the transaction that holds the user's credential lock,
+  // so the new pair commits or rolls back with the code or refresh token it
+  // replaces. See ../../db/repositories/oauth-user-lock.
+  executor: OAuthDbExecutor,
 ) {
   const accessToken = generateSecureAccessToken();
   const refreshToken = generateSecureRefreshToken();
 
-  await oauthRepository.setAccessToken(accessToken, {
-    client_id: clientId,
-    user_id: userId,
-    scope,
-    expires_at: Date.now() + ACCESS_TOKEN_EXPIRY * 1000,
-    family_id: familyId,
-    // The refresh token and its expiry travel as one pair, so a token can never
-    // be stored with a refresh token but no expiry — the never-reaped,
-    // never-expiring shape migration 0035's CHECK also forbids at the column
-    // level.
-    refresh: {
-      token: refreshToken,
-      expires_at: Date.now() + REFRESH_TOKEN_EXPIRY * 1000,
+  await oauthRepository.setAccessToken(
+    accessToken,
+    {
+      client_id: clientId,
+      user_id: userId,
+      scope,
+      expires_at: Date.now() + ACCESS_TOKEN_EXPIRY * 1000,
+      family_id: familyId,
+      // The refresh token and its expiry travel as one pair, so a token can never
+      // be stored with a refresh token but no expiry — the never-reaped,
+      // never-expiring shape migration 0035's CHECK also forbids at the column
+      // level.
+      refresh: {
+        token: refreshToken,
+        expires_at: Date.now() + REFRESH_TOKEN_EXPIRY * 1000,
+      },
     },
-  });
+    executor,
+  );
 
   return { accessToken, refreshToken };
 }
@@ -433,6 +522,60 @@ function evaluateClientCredentials(
 }
 
 /**
+ * Request parameters the token and revocation endpoints read, each defined by
+ * RFC 6749 and RFC 7009 as a single string value.
+ *
+ * Both endpoints accept JSON and form bodies, and both parsers can hand a
+ * handler something else for these names: JSON allows arrays, objects, numbers
+ * and null, and the extended form parser turns `token[]=a` or a repeated key
+ * into an array and `token[a]=b` into an object. Before this check such a
+ * value reached hashing, string comparison or a database query. Hashing an
+ * array or object throws, so /oauth/revoke answered 500 and wrote an error
+ * line on every request without counting it against its failure budget, and
+ * an array holding the right string could compare equal after coercion.
+ */
+const OAUTH_STRING_PARAMETERS = [
+  "grant_type",
+  "code",
+  "redirect_uri",
+  "code_verifier",
+  "refresh_token",
+  "client_id",
+  "client_secret",
+  "token",
+] as const;
+
+/** A parsed body the endpoints can read parameters from: a plain object. */
+function isParameterObject(body: unknown): body is Record<string, unknown> {
+  return typeof body === "object" && body !== null && !Array.isArray(body);
+}
+
+/**
+ * The first supplied parameter from OAUTH_STRING_PARAMETERS whose value is not
+ * a string, or null when every supplied one is a string. An absent parameter
+ * is fine here; each grant decides for itself which ones it requires. The
+ * returned name is one of the fixed names above, never request text, so it is
+ * safe to echo in an error description.
+ */
+function firstNonStringParameter(body: Record<string, unknown>): string | null {
+  for (const name of OAUTH_STRING_PARAMETERS) {
+    if (Object.prototype.hasOwnProperty.call(body, name)) {
+      if (typeof body[name] !== "string") {
+        return name;
+      }
+    }
+  }
+  return null;
+}
+
+function refuseNonStringParameter(res: express.Response, name: string) {
+  return res.status(400).json({
+    error: "invalid_request",
+    error_description: `The ${name} parameter must be a single string value`,
+  });
+}
+
+/**
  * OAuth 2.0 Token Endpoint
  * Handles token exchange requests from MCP clients
  * Supports authorization_code and refresh_token grant types
@@ -454,6 +597,25 @@ tokenRouter.post("/oauth/token", rateLimitToken, async (req, res) => {
       });
     }
 
+    // A JSON array is an object to `typeof` but carries no named parameters.
+    // Refused here with the same answer as a missing body, and without
+    // logging the body, which may hold credentials.
+    if (!isParameterObject(req.body)) {
+      return res.status(400).json({
+        error: "invalid_request",
+        error_description:
+          "Request body is missing or malformed. Ensure Content-Type is application/json or application/x-www-form-urlencoded",
+      });
+    }
+
+    // Before any parameter is hashed, compared or looked up, so a malformed
+    // value can neither throw nor consume a code or refresh token. This route
+    // keeps its request limiter (rateLimitToken) for repeated refusals.
+    const nonString = firstNonStringParameter(req.body);
+    if (nonString) {
+      return refuseNonStringParameter(res, nonString);
+    }
+
     const { grant_type } = req.body;
 
     if (grant_type === "refresh_token") {
@@ -470,7 +632,7 @@ tokenRouter.post("/oauth/token", rateLimitToken, async (req, res) => {
         "Supported grant types: authorization_code, refresh_token",
     });
   } catch (error) {
-    logger.error("Error in OAuth token endpoint:", error);
+    logger.error("Error in OAuth token endpoint:", describeDbError(error));
     res.status(500).json({
       error: "server_error",
       error_description: "Internal server error",
@@ -503,23 +665,37 @@ async function handleAuthorizationCodeGrant(
     });
   }
 
+  // Read once per request (see resolveCodeReplayMode): the lookup below, the
+  // lock callback and the replay handling must all agree on the mode.
+  const replayMode = resolveCodeReplayMode();
+  const presentedCode = {
+    code,
+    clientId: client_id,
+    redirectUri: redirect_uri,
+    codeVerifier: code_verifier,
+  };
+
   // Look up the authorization code
   const codeData = await oauthRepository.getAuthCode(code);
   if (!codeData) {
+    // No live code: unknown, expired-and-reaped, or already redeemed. Only the
+    // last is a replay, and only a presentation that proves possession of the
+    // original exchange is acted on (see handleSpentCodePresentation). Whatever
+    // it finds, the caller gets the same answer it always did, so a holder of a
+    // spent code learns nothing about whether detection fired.
+    if (replayMode !== "off") {
+      await handleSpentCodePresentation(req, replayMode, presentedCode);
+    }
     return res.status(400).json({
       error: "invalid_grant",
       error_description: "Invalid or expired authorization code",
     });
   }
 
-  // Check if code has expired (10 minutes)
-  if (Date.now() > codeData.expires_at.getTime()) {
-    // Emitted before the delete for the reason given on the refresh-expiry
-    // branch below: this is a rejection that destroys the row it just read, so
-    // the row here is the only surviving evidence the code ever existed. The
-    // client is UNAUTHENTICATED at this point — auth-method validation happens
-    // further down — but the branch is still bounded, because reaching it
-    // requires a real, currently-stored authorization code and consumes it.
+  // Both expiry checks use the same event, before deleting the expired code:
+  // it is the surviving evidence that the credential existed. The first
+  // check precedes client authentication but is bounded by a real stored code.
+  const emitCodeExpired = () => {
     emitTokenLifecycle(req, {
       action: "oauth.token.issue",
       clientId: codeData.client_id,
@@ -535,6 +711,33 @@ async function handleAuthorizationCodeGrant(
         expires_at: isoOrNull(codeData.expires_at),
       },
     });
+  };
+
+  // Check if code has expired (the lifetime is set when it is minted, see
+  // authorizationCodeTtlMs in ./authorization).
+  if (Date.now() > codeData.expires_at.getTime()) {
+    if (replayMode !== "off") {
+      // The first read can see a winner's uncommitted delete even after the
+      // code expires. Wait for its lock and distinguish that redeemed code
+      // from an expired live one: the spent record's margin still applies.
+      const wasRedeemed = await oauthRepository.withUserLock(
+        codeData.user_id,
+        async (tx) => {
+          if (await oauthRepository.getAuthCode(code, tx)) {
+            return false;
+          }
+          await handleSpentCodePresentation(req, replayMode, presentedCode, tx);
+          return true;
+        },
+      );
+      if (wasRedeemed) {
+        return res.status(400).json({
+          error: "invalid_grant",
+          error_description: "Invalid or expired authorization code",
+        });
+      }
+    }
+    emitCodeExpired();
     await oauthRepository.deleteAuthCode(code);
     return res.status(400).json({
       error: "invalid_grant",
@@ -564,6 +767,33 @@ async function handleAuthorizationCodeGrant(
       error: "invalid_client",
       error_description: "Client not found or not registered",
     });
+  }
+
+  // Client approval (migration 0042), from the live row, before the code is
+  // consumed: a refused exchange leaves the code where it was. The consent
+  // decision does not mint a code for a client that is not approved, so a
+  // code reaching here for one predates a status change or was written
+  // outside that path; either way it buys nothing. Approval only moves
+  // pending to approved or rejected, so an approved row read here stays
+  // approved through the consume below.
+  if (!isOAuthClientApproved(clientData)) {
+    logger.warn(
+      `[oauth] token rejected reason=client_not_approved grant=authorization_code client=${codeData.client_id} user=${codeData.user_id}`,
+    );
+    return res.status(400).json(CLIENT_NOT_APPROVED_ERROR);
+  }
+
+  // The allowlist gate for a client metadata document row (migration 0046),
+  // the analogue of the approval gate above: a `cimd` row whose entry was
+  // removed from OAUTH_CIMD_ALLOWED_CLIENTS exchanges no code. Before the code
+  // is consumed, for the same reason, so a refusal leaves everything intact;
+  // and it never fetches: only the authorize endpoint resolves a document,
+  // because a fetch here would let an unauthenticated token POST trigger one.
+  if (isCimdRowBlocked(clientData)) {
+    logger.warn(
+      `[oauth] token rejected reason=cimd_not_admitted grant=authorization_code client=${JSON.stringify(codeData.client_id.slice(0, 200))} user=${codeData.user_id}`,
+    );
+    return res.status(400).json(CLIENT_NOT_APPROVED_ERROR);
   }
 
   // Validate client authentication based on registered auth method. The row was
@@ -601,12 +831,10 @@ async function handleAuthorizationCodeGrant(
   // against code interception. The authorize handler refuses to mint a "plain"
   // code, so a stored one is not reachable through the normal flow; this branch
   // is the defense-in-depth twin that refuses it here too.
-  const crypto = await import("crypto");
   let challengeFromVerifier: string;
 
   if (codeData.code_challenge_method === "S256") {
-    const hash = crypto.createHash("sha256").update(code_verifier).digest();
-    challengeFromVerifier = hash.toString("base64url");
+    challengeFromVerifier = s256Challenge(code_verifier);
   } else {
     return res.status(400).json({
       error: "invalid_grant",
@@ -646,20 +874,99 @@ async function handleAuthorizationCodeGrant(
   // on two concurrent redemptions of the same code only one delete removes the
   // row, so exactly one caller proceeds and the loser is refused invalid_grant
   // rather than both minting a token pair for the same code.
-  const consumed = await oauthRepository.consumeAuthCode(code);
-  if (!consumed) {
+  //
+  // The consume and the insert of the new pair run in ONE transaction under
+  // the user's OAuth credential lock, the lock users.revokeAccess takes before
+  // it deletes codes and tokens. Without it a code consumed just before a
+  // revoke committed could still insert its pair after the revoke, leaving a
+  // live credential the administrator was told was gone. A failed insert rolls
+  // the consume back with it. A new authorization code grant starts a new
+  // refresh-token family.
+  //
+  // The spent-code record (migration 0045, unless OAUTH_CODE_REPLAY=off) is
+  // written in this same transaction, after the pair: consume, pair and record
+  // commit together or none do. A failed record write therefore fails the
+  // grant (the code stays redeemable) instead of minting a pair no replay could
+  // ever be tied back to. The challenge is read into a local so the narrowing
+  // from the PKCE check above holds inside the closure.
+  const codeChallenge: string = codeData.code_challenge;
+  const issued = await oauthRepository.withUserLock(
+    codeData.user_id,
+    async (tx) => {
+      // Waiting for the user lock can outlast the code or an administrator's
+      // disable. Re-check both here before consuming it; a disabled account
+      // keeps its code so re-enabling it within the TTL restores the flow.
+      if (Date.now() > codeData.expires_at.getTime()) {
+        // Expiry of the stale live row must not bypass replay detection when
+        // a winner committed while this request waited for the lock.
+        if (
+          replayMode !== "off" &&
+          !(await oauthRepository.getAuthCode(code, tx))
+        ) {
+          await handleSpentCodePresentation(req, replayMode, presentedCode, tx);
+          return null;
+        }
+        emitCodeExpired();
+        await oauthRepository.consumeAuthCode(code, tx);
+        return null;
+      }
+      if (await usersRepository.isDisabled(codeData.user_id, tx)) {
+        logger.warn(
+          `[oauth] token rejected reason=disabled grant=authorization_code client=${codeData.client_id} user=${codeData.user_id}`,
+        );
+        return null;
+      }
+      const consumed = await oauthRepository.consumeAuthCode(code, tx);
+      if (!consumed) {
+        // Lost the race for this code: another redemption consumed it between
+        // the read above and this delete. This request passed every check the
+        // winner did (client, redirect, client authentication, PKCE), so it is
+        // a validated replay. Once the winner's transaction has committed the
+        // lock hands us its record; if the code vanished for another reason
+        // (an administrator's revoke, a client delete, the reaper) there is no
+        // record and the answer is the plain refusal, as before.
+        if (
+          replayMode !== "off" &&
+          (await oauthRepository.getSpentCode(code, tx))
+        ) {
+          await revokeSpentCodeFamilyLocked(req, tx, code, replayMode);
+        }
+        return null;
+      }
+      const familyId = randomUUID();
+      const pair = await issueTokenPair(
+        codeData.client_id,
+        codeData.user_id,
+        codeData.scope,
+        familyId,
+        tx,
+      );
+      if (replayMode !== "off") {
+        await oauthRepository.recordSpentCode(
+          code,
+          {
+            family_id: familyId,
+            client_id: codeData.client_id,
+            user_id: codeData.user_id,
+            redirect_uri: codeData.redirect_uri,
+            code_challenge: codeChallenge,
+            expires_at: new Date(
+              codeData.expires_at.getTime() + SPENT_CODE_MARGIN_MS,
+            ),
+          },
+          tx,
+        );
+      }
+      return pair;
+    },
+  );
+  if (!issued) {
     return res.status(400).json({
       error: "invalid_grant",
       error_description: "Invalid or expired authorization code",
     });
   }
-
-  // Issue access token + refresh token
-  const { accessToken, refreshToken } = await issueTokenPair(
-    codeData.client_id,
-    codeData.user_id,
-    codeData.scope,
-  );
+  const { accessToken, refreshToken } = issued;
 
   logTokenIssued({
     grantType: "authorization_code",
@@ -669,8 +976,8 @@ async function handleAuthorizationCodeGrant(
     accessToken,
   });
 
-  // After issueTokenPair, i.e. after setAccessToken committed the row — a
-  // token that failed to persist must not leave a row saying it was issued.
+  // After the transaction above committed the row: a token that failed to
+  // persist must not leave a row saying it was issued.
   emitTokenIssued(req, {
     action: "oauth.token.issue",
     grantType: "authorization_code",
@@ -692,6 +999,30 @@ async function handleAuthorizationCodeGrant(
 /**
  * Handle grant_type=refresh_token
  * Issues a new access token + refresh token pair (token rotation).
+ *
+ * ATOMIC ROTATION. A refresh token is single-use, and a rotation is three
+ * writes: claim the presented token, record it as rotated out, insert the new
+ * pair. All three run in ONE transaction under the user's OAuth credential
+ * lock (../../db/repositories/oauth-user-lock), and the claim is a
+ * DELETE ... RETURNING on the presented token's hash, so of two requests
+ * presenting the same token exactly one gets a row back and only that one
+ * mints. users.revokeAccess, reuse detection's family revoke and /oauth/revoke
+ * take the same lock before deleting, so a refresh in flight can no longer
+ * insert a pair after a revoke committed: it waits, re-reads, and finds
+ * nothing to rotate.
+ *
+ * The unlocked lookup at the top only identifies whose lock to take. Every
+ * check that decides the outcome (expiry, client binding, client
+ * authentication, disabled account) runs again on the row re-read under the
+ * lock, before the claim, so a refused request never consumes the token.
+ *
+ * STRICT REUSE, KEPT ON PURPOSE. A request that loses the race for a token
+ * finds it already rotated out and takes the reuse path, which revokes the
+ * whole family, including the pair the winner just received. So a client
+ * that retries a refresh whose reply it lost must sign in again. That is the
+ * existing reuse policy (migration 0037) applied consistently: the server
+ * cannot tell a lost reply from a stolen token presented twice, and a grace
+ * window for replays would hand the thief the same window.
  */
 async function handleRefreshTokenGrant(
   req: express.Request,
@@ -716,50 +1047,306 @@ async function handleRefreshTokenGrant(
     });
   }
 
-  // Look up the token row by refresh_token
-  const tokenData = await oauthRepository.getByRefreshToken(refresh_token);
-  if (!tokenData) {
-    // Not a live token — but it may be a refresh token this family already
-    // rotated OUT (migration 0037). Refresh tokens are single-use, so a
-    // rotated-out token presented again is reuse: either the legitimate client
-    // is a step behind (its rotation reply was lost) or the token was stolen
-    // and the thief rotated it. Both are handled the safe way — revoke the
-    // whole family — because the two are indistinguishable at the wire and
-    // leaving the live chain running is the failure that matters. The reuse row
-    // is emitted BEFORE the revoke, and never awaited, for the reason
-    // emitTokenLifecycle documents: the record has to survive a delete that
-    // throws, and the delete is exactly what destroys the family being
-    // investigated. Collapsing the family (live rows AND markers) makes a
-    // replay after revocation take this same branch with no marker to match, so
-    // it falls through to the unknown-token response below — one reuse row per
-    // family compromise, not one per replay.
-    const reused = await oauthRepository.getRotatedRefreshToken(refresh_token);
-    if (reused) {
-      emitTokenLifecycle(req, {
-        action: "oauth.token.reuse",
-        clientId: reused.client_id,
-        userId: reused.user_id,
-        token: refresh_token,
-        outcome: "denied",
-        httpStatus: 400,
-        detail: {
-          reason: "refresh_token_reuse",
-          family_id: reused.family_id,
-        },
+  // Whose lock to take. A live row or a rotated-out marker both name the
+  // owning user; nothing else is decided from this unlocked read.
+  const preliminary = await oauthRepository.getByRefreshToken(refresh_token);
+  const ownerId =
+    preliminary?.user_id ??
+    (await oauthRepository.getRotatedRefreshToken(refresh_token))?.user_id;
+  if (!ownerId) {
+    return refuseInvalidRefreshToken(res);
+  }
+
+  const clientAuthMode = resolveRefreshClientAuthMode();
+  const outcome = await oauthRepository.withUserLock(ownerId, (tx) =>
+    rotateRefreshTokenLocked(req, tx, refresh_token, client_id, clientAuthMode),
+  );
+
+  switch (outcome.kind) {
+    case "invalid":
+      // Byte-identical for an unknown token, a detected reuse and a disabled
+      // account: a holder of a stolen or stale refresh token learns only "this
+      // no longer works", never that they tripped detection.
+      return refuseInvalidRefreshToken(res);
+    case "expired":
+      return res.status(400).json({
+        error: "invalid_grant",
+        error_description: "Refresh token has expired",
       });
-      const revoked = await oauthRepository.revokeFamily(reused.family_id);
-      logger.warn(
-        `[oauth] refresh token reuse detected; family revoked ` +
-          `client=${reused.client_id} user=${reused.user_id} tokens_revoked=${revoked}`,
-      );
-    }
-    // Byte-identical to the reuse response above and to the disabled-account
-    // and expired branches: a holder of a stolen or stale refresh token learns
-    // only "this no longer works", never that they tripped detection.
-    return res.status(400).json({
-      error: "invalid_grant",
-      error_description: "Invalid refresh token",
-    });
+    case "client_mismatch":
+      return res.status(400).json({
+        error: "invalid_client",
+        error_description: "Client ID does not match",
+      });
+    case "client_refused":
+      return res.status(401).json({
+        error: "invalid_client",
+        error_description: outcome.refusal,
+      });
+    case "client_not_approved":
+      return res.status(400).json(CLIENT_NOT_APPROVED_ERROR);
+    case "issued":
+      break;
+  }
+
+  const { tokenData, accessToken, refreshToken, clientAuth } = outcome;
+
+  // Everything below runs after the transaction committed, so a pair that
+  // failed to persist never leaves an issued line or audit row behind.
+  //
+  // `rotated=true` is unconditional here because this handler always mints a
+  // replacement refresh token and deletes the redeemed one above. It is logged
+  // anyway so the 48h traffic read can tell a rotating client from a client that
+  // is somehow reusing a refresh token, without re-reading this file.
+  logTokenIssued({
+    grantType: "refresh_token",
+    clientId: tokenData.client_id,
+    userId: tokenData.user_id,
+    accessToken,
+    rotatedRefreshToken: true,
+    clientAuth: clientAuth?.outcome,
+  });
+
+  emitTokenIssued(req, {
+    action: "oauth.token.refresh",
+    grantType: "refresh_token",
+    clientId: tokenData.client_id,
+    userId: tokenData.user_id,
+    accessToken,
+    clientAuth: clientAuth?.outcome,
+  });
+
+  res.json({
+    access_token: accessToken,
+    token_type: "Bearer",
+    expires_in: ACCESS_TOKEN_EXPIRY,
+    refresh_token: refreshToken,
+    scope: tokenData.scope,
+  });
+}
+
+function refuseInvalidRefreshToken(res: express.Response) {
+  return res.status(400).json({
+    error: "invalid_grant",
+    error_description: "Invalid refresh token",
+  });
+}
+
+type RefreshRotationOutcome =
+  | { kind: "invalid" }
+  | { kind: "expired" }
+  | { kind: "client_mismatch" }
+  | { kind: "client_refused"; refusal: string }
+  | { kind: "client_not_approved" }
+  | {
+      kind: "issued";
+      tokenData: { client_id: string; user_id: string; scope: string };
+      accessToken: string;
+      refreshToken: string;
+      clientAuth: ReturnType<typeof evaluateClientCredentials>;
+    };
+
+/**
+ * Reuse detection (migration 0037), run under the owner's credential lock.
+ *
+ * The presented token is not live, but it may be one this family already
+ * rotated OUT. Refresh tokens are single-use, so a rotated-out token presented
+ * again is reuse: either the legitimate client is a step behind (its rotation
+ * reply was lost, or it lost a race with its own duplicate request) or the
+ * token was stolen and the thief rotated it. Both are handled the safe way,
+ * revoke the whole family, because the two are indistinguishable at the wire
+ * and leaving the live chain running is the failure that matters. The reuse
+ * row is emitted BEFORE the revoke, and never awaited, for the reason
+ * emitTokenLifecycle documents: the record has to survive a delete that
+ * throws, and the delete is exactly what destroys the family being
+ * investigated. Collapsing the family (live rows AND markers) makes a replay
+ * after revocation find no marker and fall through to the unknown-token
+ * response: one reuse row per family compromise, not one per replay.
+ *
+ * The family revoke reuses the caller's `tx`; it must not open a second
+ * transaction for a user whose lock this one already holds.
+ */
+async function revokeReusedFamilyLocked(
+  req: express.Request,
+  tx: OAuthTx,
+  refreshToken: string,
+): Promise<void> {
+  const reused = await oauthRepository.getRotatedRefreshToken(refreshToken, tx);
+  if (!reused) {
+    return;
+  }
+  emitTokenLifecycle(req, {
+    action: "oauth.token.reuse",
+    clientId: reused.client_id,
+    userId: reused.user_id,
+    token: refreshToken,
+    outcome: "denied",
+    httpStatus: 400,
+    detail: {
+      reason: "refresh_token_reuse",
+      family_id: reused.family_id,
+    },
+  });
+  const revoked = await oauthRepository.revokeFamily(reused.family_id, tx);
+  logger.warn(
+    `[oauth] refresh token reuse detected; family revoked ` +
+      `client=${reused.client_id} user=${reused.user_id} tokens_revoked=${revoked}`,
+  );
+}
+
+/**
+ * A presentation of an authorization code that has no live row. Acts only when
+ * the presentation proves possession of the exchange that spent the code; any
+ * failed check changes nothing, writes nothing and returns, and the caller
+ * answers the unchanged invalid_grant either way.
+ *
+ * WHY THE CHECKS. Authorization codes travel in redirect URLs, so a code alone
+ * is a value an observer can have. If merely presenting a spent code revoked
+ * its family, anyone who saw a code could log the legitimate user out: the
+ * detection would be a revocation lever. RFC 6749 section 4.1.2 says a
+ * server SHOULD revoke on reuse, not MUST, and this is the deliberate
+ * narrowing of that SHOULD. The checks are the ones redemption itself makes,
+ * in the same order, cheapest first, so a presentation is acted on only when
+ * it could have redeemed the code had it still been live: the client and
+ * redirect it was bound to (RFC 6749 section 4.1.3), a code_verifier whose S256
+ * digest is the stored challenge (RFC 7636 section 4.6), and for a confidential
+ * client its secret. The challenge was public (it travelled in the authorize
+ * URL), the verifier never did, so the verifier is what separates the party
+ * that started the flow from one that only saw the redirect.
+ *
+ * An unknown code finds no record and costs one primary-key read, bounded by
+ * the endpoint's request limiter.
+ */
+async function handleSpentCodePresentation(
+  req: express.Request,
+  mode: Exclude<CodeReplayMode, "off">,
+  presented: {
+    code: string;
+    clientId: unknown;
+    redirectUri: unknown;
+    codeVerifier: unknown;
+  },
+  // An expiry check may already hold the owner's lock. Reuse its transaction
+  // for every read and write instead of opening a lock that waits on itself.
+  tx?: OAuthTx,
+): Promise<void> {
+  const spent = await oauthRepository.getSpentCode(presented.code, tx);
+  if (!spent) {
+    return;
+  }
+  if (
+    spent.client_id !== presented.clientId ||
+    spent.redirect_uri !== presented.redirectUri
+  ) {
+    return;
+  }
+  if (
+    typeof presented.codeVerifier !== "string" ||
+    s256Challenge(presented.codeVerifier) !== spent.code_challenge
+  ) {
+    return;
+  }
+  const client = await oauthRepository.getClient(spent.client_id, tx);
+  if (!client) {
+    return;
+  }
+  const clientAuth = evaluateClientCredentials(req, client);
+  if (clientAuth && clientAuth.outcome !== "verified") {
+    return;
+  }
+  // The same per-user credential lock every mint and revoke takes, so the
+  // family cannot gain a member between the count and the revoke below.
+  if (tx) {
+    await revokeSpentCodeFamilyLocked(req, tx, presented.code, mode);
+  } else {
+    await oauthRepository.withUserLock(spent.user_id, (lockedTx) =>
+      revokeSpentCodeFamilyLocked(req, lockedTx, presented.code, mode),
+    );
+  }
+}
+
+/**
+ * Act on a validated replay of a spent authorization code, under the owner's
+ * credential lock. Both the sequential path (handleSpentCodePresentation) and
+ * the concurrent one (a redemption that lost the race for the live code) end
+ * here, and both hand over the lock's `tx`: the lock is not re-entrant, so
+ * opening a second transaction for the same user would wait on itself.
+ *
+ * The record is consumed first. Consuming it is the gate that makes exactly
+ * one replay act: of two replays arriving together one gets the row and the
+ * other, and every later one, gets nothing and returns, so a compromised code
+ * writes one audit row, not one per attempt.
+ *
+ * The audit row is emitted BEFORE the revoke and never awaited, for the reason
+ * emitTokenLifecycle documents: the record has to survive a delete that
+ * throws. `tokens_live` is counted under the lock, before the revoke, so it is
+ * exact, and `family_revoked` is derived from it: a replay after
+ * users.revokeAccess (which deletes a family's tokens but not this record)
+ * finds none live, and the row says nothing was revoked rather than claiming a
+ * revoke that did nothing. In `log` mode `tokens_live` above zero is the
+ * baseline signal: a replay that, under `revoke`, would have ended a live
+ * session.
+ */
+async function revokeSpentCodeFamilyLocked(
+  req: express.Request,
+  tx: OAuthTx,
+  code: string,
+  mode: Exclude<CodeReplayMode, "off">,
+): Promise<void> {
+  const spent = await oauthRepository.consumeSpentCode(code, tx);
+  if (!spent) {
+    return;
+  }
+  const tokensLive = await oauthRepository.countFamilyAccessTokens(
+    spent.family_id,
+    tx,
+  );
+  const familyRevoked = mode === "revoke" && tokensLive > 0;
+  emitTokenLifecycle(req, {
+    action: "oauth.token.reuse",
+    clientId: spent.client_id,
+    userId: spent.user_id,
+    token: code,
+    outcome: "denied",
+    httpStatus: 400,
+    detail: {
+      reason: "authorization_code_reuse",
+      token_type: "authorization_code",
+      family_id: spent.family_id,
+      mode,
+      tokens_live: tokensLive,
+      family_revoked: familyRevoked,
+    },
+  });
+  if (mode === "revoke") {
+    await oauthRepository.revokeFamily(spent.family_id, tx);
+  }
+  logger.warn(
+    `[oauth] authorization code reuse detected; mode=${mode} ` +
+      `client=${spent.client_id} user=${spent.user_id} ` +
+      `tokens_live=${tokensLive} family_revoked=${familyRevoked}`,
+  );
+}
+
+/**
+ * The refresh grant's decisions and writes, inside the owner's credential lock.
+ * Every query goes through `tx`: a query on the shared pool from inside this
+ * callback would hold one pool connection while waiting for another, and
+ * enough concurrent refreshes doing that would exhaust the pool.
+ */
+async function rotateRefreshTokenLocked(
+  req: express.Request,
+  tx: OAuthTx,
+  refresh_token: string,
+  client_id: string | undefined,
+  clientAuthMode: RefreshClientAuthMode,
+): Promise<RefreshRotationOutcome> {
+  // Re-read under the lock: every row committed before the lock was granted
+  // is visible now, so a rotation or revoke that won the race shows here.
+  const tokenData = await oauthRepository.getByRefreshToken(refresh_token, tx);
+  if (!tokenData) {
+    await revokeReusedFamilyLocked(req, tx, refresh_token);
+    return { kind: "invalid" };
   }
 
   // Check refresh token expiry. A NULL expiry is treated as expired, NOT as
@@ -806,19 +1393,13 @@ async function handleRefreshTokenGrant(
         refresh_token_expires_at: isoOrNull(tokenData.refresh_token_expires_at),
       },
     });
-    await oauthRepository.deleteAccessTokenByHash(tokenData.access_token);
-    return res.status(400).json({
-      error: "invalid_grant",
-      error_description: "Refresh token has expired",
-    });
+    await oauthRepository.deleteAccessTokenByHash(tokenData.access_token, tx);
+    return { kind: "expired" };
   }
 
   // Validate client_id matches (if provided)
   if (client_id && tokenData.client_id !== client_id) {
-    return res.status(400).json({
-      error: "invalid_client",
-      error_description: "Client ID does not match",
-    });
+    return { kind: "client_mismatch" };
   }
 
   // Confidential-client authentication (RFC 6749 section 6), per
@@ -827,40 +1408,60 @@ async function handleRefreshTokenGrant(
   // client was refused just above, and one that named none is still the
   // token's client, so this is the row whose secret must be shown.
   //
-  // Before the disabled check and the rotation below, for the reason the
+  // Before the disabled check and the claim below, for the reason the
   // disabled check gives: a refusal here must leave the token row intact, so a
   // misconfigured client that is fixed can still refresh.
-  const clientAuthMode = resolveRefreshClientAuthMode();
-  const clientData = await oauthRepository.getClient(tokenData.client_id);
+  const clientData = await oauthRepository.getClient(tokenData.client_id, tx);
   if (!clientData) {
     // Unreachable except in a race: access tokens reference oauth_clients with
     // ON DELETE CASCADE, so a token cannot outlive its client row. Without a
-    // row there is no method to judge by. `enforce` refuses (fail closed);
-    // `log` proceeds as before, where the mint below fails on that same
-    // foreign key.
+    // row there is no method to judge by and no approval to check. `enforce`
+    // keeps its own refusal; `log` falls through to the approval check below,
+    // which refuses a missing row in every mode (before, `log` proceeded and
+    // the mint failed on the foreign key, rolling the claim back).
     logger.warn(
       `[oauth] refresh client auth outcome=client_not_found mode=${clientAuthMode} client=${tokenData.client_id} user=${tokenData.user_id}`,
     );
     if (clientAuthMode === "enforce") {
-      return res.status(401).json({
-        error: "invalid_client",
-        error_description: "Client not found or not registered",
-      });
+      return {
+        kind: "client_refused",
+        refusal: "Client not found or not registered",
+      };
     }
   }
-  // A JSON body can put an object or array in client_secret. Hashing coerces
-  // it to a string, which can throw (an object with a non-callable toString)
-  // or authenticate an array containing the secret. Refresh must classify
-  // malformed credentials without breaking log mode's existing response;
-  // keep the authorization-code grant's existing evaluation unchanged.
-  const clientAuth: ReturnType<typeof evaluateClientCredentials> =
-    clientData?.token_endpoint_auth_method === "client_secret_post" &&
-    req.body.client_secret &&
-    typeof req.body.client_secret !== "string"
-      ? { outcome: "invalid", refusal: "Invalid client secret" }
-      : clientData
-        ? evaluateClientCredentials(req, clientData)
-        : null;
+
+  // Client approval (migration 0042), from the row the TOKEN names, so a
+  // request that omits client_id is still judged against its client, and in
+  // both OAUTH_REFRESH_CLIENT_AUTH modes. Before the claim, the rotated
+  // marker and the mint, so a refusal consumes, records and deletes nothing
+  // and the row stays exactly as it was. Not audited, by the doctrine on
+  // emitTokenLifecycle: a refusal that destroys nothing would write a row
+  // per replay. The log line is the record.
+  if (!isOAuthClientApproved(clientData)) {
+    logger.warn(
+      `[oauth] token rejected reason=client_not_approved grant=refresh_token client=${tokenData.client_id} user=${tokenData.user_id}`,
+    );
+    return { kind: "client_not_approved" };
+  }
+
+  // The allowlist gate for a client metadata document row (migration 0046), in
+  // the same place and with the same effect as the approval gate above: before
+  // the claim, the marker and the mint, so a refusal consumes and records
+  // nothing and the token is refreshable again once the entry is back.
+  // Removing an entry therefore stops refreshes as well as new authorizations;
+  // access tokens already issued live until they expire.
+  if (isCimdRowBlocked(clientData)) {
+    logger.warn(
+      `[oauth] token rejected reason=cimd_not_admitted grant=refresh_token client=${JSON.stringify(tokenData.client_id.slice(0, 200))} user=${tokenData.user_id}`,
+    );
+    return { kind: "client_not_approved" };
+  }
+
+  // client_secret is a string or absent here: the endpoint refuses any other
+  // type before a grant handler runs (firstNonStringParameter).
+  const clientAuth = clientData
+    ? evaluateClientCredentials(req, clientData)
+    : null;
   if (clientAuth && clientAuth.outcome !== "verified") {
     if (clientAuthMode === "enforce") {
       // Not audited, by the doctrine on emitTokenLifecycle: the refusal
@@ -871,10 +1472,7 @@ async function handleRefreshTokenGrant(
         `[oauth] token rejected reason=client_auth_${clientAuth.outcome} grant=refresh_token ` +
           `method=${clientData?.token_endpoint_auth_method} client=${tokenData.client_id} user=${tokenData.user_id}`,
       );
-      return res.status(401).json({
-        error: "invalid_client",
-        error_description: clientAuth.refusal,
-      });
+      return { kind: "client_refused", refusal: clientAuth.refusal };
     }
     // `log`: record and proceed. The issued line and the audit row below carry
     // the same outcome; this WARN is what makes an unauthenticated refresh
@@ -892,88 +1490,73 @@ async function handleRefreshTokenGrant(
   // credential it already has. Disable has to mean the NEXT request fails, and
   // this is the request it makes.
   //
-  // Deliberately placed BEFORE the rotation delete below: disable is a
-  // reversible lockout, not a revocation. Rejecting after the delete would
-  // destroy the token row and permanently break the connector even after an
-  // admin presses Enable, quietly turning Disable into Revoke. Leaving the row
-  // intact costs nothing — this check re-runs and refuses on every retry for
-  // as long as the account stays disabled.
+  // Deliberately placed BEFORE the claim below: disable is a reversible
+  // lockout, not a revocation. Rejecting after the claim would destroy the
+  // token row and permanently break the connector even after an admin presses
+  // Enable, quietly turning Disable into Revoke. Leaving the row intact costs
+  // nothing — this check re-runs and refuses on every retry for as long as the
+  // account stays disabled.
   //
-  // The response is byte-identical to the unknown-refresh-token branch above.
-  // A holder of a stolen refresh token learns only "this no longer works", not
+  // The response is byte-identical to the unknown-refresh-token branch. A
+  // holder of a stolen refresh token learns only "this no longer works", not
   // that they tripped an admin lock — the `reason=disabled` distinction lives
   // in the server log, where the operator reads it and the attacker does not.
-  if (await usersRepository.isDisabled(tokenData.user_id)) {
+  if (await usersRepository.isDisabled(tokenData.user_id, tx)) {
     logger.warn(
       `[oauth] token rejected reason=disabled grant=refresh_token client=${tokenData.client_id} user=${tokenData.user_id}`,
     );
-    return res.status(400).json({
-      error: "invalid_grant",
-      error_description: "Invalid refresh token",
-    });
+    return { kind: "invalid" };
   }
 
-  // Record the rotated-out refresh token BEFORE deleting the row, so a later
-  // presentation of it is detected as reuse (migration 0037). The marker is
-  // keyed on the stored hash — tokenData.refresh_token is already that digest,
-  // so it is passed through unchanged rather than re-hashed. The row was found
-  // BY its refresh token and passed the expiry guard above, so both the hash
-  // and its expiry are present on the real path; the guard only satisfies the
-  // nullable column types. Recorded before the delete so there is no window in
-  // which the token is neither live nor marked as rotated.
-  if (tokenData.refresh_token && tokenData.refresh_token_expires_at) {
-    await oauthRepository.recordRotatedRefreshToken({
-      refreshTokenHash: tokenData.refresh_token,
-      familyId: tokenData.family_id,
-      clientId: tokenData.client_id,
-      userId: tokenData.user_id,
-      expiresAt: tokenData.refresh_token_expires_at,
-    });
+  // The single-use gate. Only a caller that gets exactly one live row back
+  // may mint. Under the lock the row read above is still there, unless a
+  // writer that does not take the lock (the expiry sweeper, a client-delete
+  // cascade) removed it in between; that case takes the reuse path like any
+  // other missing token.
+  const claimed = await oauthRepository.claimRefreshToken(refresh_token, tx);
+  if (claimed.length !== 1) {
+    await revokeReusedFamilyLocked(req, tx, refresh_token);
+    return { kind: "invalid" };
+  }
+  const row = claimed[0];
+
+  // Record the rotated-out refresh token so a later presentation of it is
+  // detected as reuse (migration 0037). The marker is keyed on the stored hash
+  // (row.refresh_token is already that digest), so it is passed through
+  // unchanged rather than re-hashed. The row was claimed BY its refresh token
+  // and passed the expiry guard above, so both values are present; the guard
+  // only satisfies the nullable column types. Same transaction as the claim,
+  // so there is no instant at which the token is neither live nor marked.
+  if (row.refresh_token && row.refresh_token_expires_at) {
+    await oauthRepository.recordRotatedRefreshToken(
+      {
+        refreshTokenHash: row.refresh_token,
+        familyId: row.family_id,
+        clientId: row.client_id,
+        userId: row.user_id,
+        expiresAt: row.refresh_token_expires_at,
+      },
+      tx,
+    );
   }
 
-  // Delete old token row (rotation: old refresh token is single-use). The row
-  // is in hand from getByRefreshToken, so delete by its stored hash rather than
-  // re-hashing it through deleteAccessToken.
-  await oauthRepository.deleteAccessTokenByHash(tokenData.access_token);
-
-  // Issue new access token + refresh token. The new pair inherits the rotated
-  // row's family, so reuse of any rotated-out member revokes the whole chain.
+  // Issue the new pair. It inherits the rotated row's family, so reuse of any
+  // rotated-out member revokes the whole chain.
   const { accessToken, refreshToken } = await issueTokenPair(
-    tokenData.client_id,
-    tokenData.user_id,
-    tokenData.scope,
-    tokenData.family_id,
+    row.client_id,
+    row.user_id,
+    row.scope,
+    row.family_id,
+    tx,
   );
 
-  // `rotated=true` is unconditional here because this handler always mints a
-  // replacement refresh token and deletes the redeemed one above. It is logged
-  // anyway so the 48h traffic read can tell a rotating client from a client that
-  // is somehow reusing a refresh token, without re-reading this file.
-  logTokenIssued({
-    grantType: "refresh_token",
-    clientId: tokenData.client_id,
-    userId: tokenData.user_id,
+  return {
+    kind: "issued",
+    tokenData: row,
     accessToken,
-    rotatedRefreshToken: true,
-    clientAuth: clientAuth?.outcome,
-  });
-
-  emitTokenIssued(req, {
-    action: "oauth.token.refresh",
-    grantType: "refresh_token",
-    clientId: tokenData.client_id,
-    userId: tokenData.user_id,
-    accessToken,
-    clientAuth: clientAuth?.outcome,
-  });
-
-  res.json({
-    access_token: accessToken,
-    token_type: "Bearer",
-    expires_in: ACCESS_TOKEN_EXPIRY,
-    refresh_token: refreshToken,
-    scope: tokenData.scope,
-  });
+    refreshToken,
+    clientAuth,
+  };
 }
 
 /**
@@ -1039,20 +1622,42 @@ function isoOrNull(value: Date | null | undefined): string | null {
  *    `denied` rather than `failure`, so a query for active attacks filters on
  *    it. Emit-first here too — the revoke is the delete that must not be able to
  *    lose the record.
- *  - A REJECTION THAT DESTROYS THE ROW IT JUST READ: emitted. Three branches
- *    qualify — an EXPIRED AUTHORIZATION CODE and an EXPIRED REFRESH TOKEN on
- *    /oauth/token, and an EXPIRED ACCESS TOKEN on /oauth/introspect. Each is
- *    bounded by exactly the argument that admits revoke above: it cannot be
- *    reached without presenting a REAL, currently-stored credential, and
- *    reaching it DELETES that credential, so a replay of the same string finds
- *    nothing and writes nothing. One row per credential destroyed. These were
- *    the only deletes in this file that left no trace anywhere — not even a
- *    `logger` line — so a stale credential simply vanished, and with it the
- *    only evidence of when the chain behind it was minted. That is what the
- *    `created_at` / `expires_at` / `refresh_token_expires_at` values in
- *    `detail` are for: they date the chain that just ended, and the destroyed
- *    row's `access_token_sha256` joins this row to the `oauth.token.issue` row
- *    that minted it.
+ *  - AUTHORIZATION-CODE REUSE (migration 0045, OAUTH_CODE_REPLAY not `off`):
+ *    emitted, as `oauth.token.reuse` with `detail.reason` set to
+ *    `authorization_code_reuse` to tell it from the refresh-token row above.
+ *    The bound is the refresh-token one, tightened further: a row is written
+ *    only by a presentation of a code that has a spent-code record AND proves
+ *    possession of the exchange (client, redirect, a verifier matching the
+ *    stored challenge, the secret for a confidential client), and the first
+ *    such presentation CONSUMES the record, so one code writes one row however
+ *    often it is replayed. An invented code has no record and writes nothing;
+ *    a real code presented without its verifier writes nothing. `detail`
+ *    carries the mode, how many tokens of the family were live, and whether
+ *    this request revoked them. Emit-first, like the others.
+ *  - A REJECTION THAT DESTROYS THE ROW IT JUST READ: emitted. Two branches
+ *    qualify, an EXPIRED AUTHORIZATION CODE and an EXPIRED REFRESH TOKEN on
+ *    /oauth/token. Each is bounded by exactly the argument that admits revoke
+ *    above: it cannot be reached without presenting a REAL, currently-stored
+ *    credential, and reaching it DELETES that credential, so a replay of the
+ *    same string finds nothing and writes nothing. One row per credential
+ *    destroyed. These were the only deletes in this file that left no trace
+ *    anywhere, not even a `logger` line, so a stale credential simply
+ *    vanished, and with it the only evidence of when the chain behind it was
+ *    minted. That is what the `created_at` / `expires_at` /
+ *    `refresh_token_expires_at` values in `detail` are for: they date the chain
+ *    that just ended, and the destroyed row's `access_token_sha256` joins this
+ *    row to the `oauth.token.issue` row that minted it.
+ *  - AN EXPIRED ACCESS TOKEN on /oauth/introspect (and on GET /oauth/userinfo,
+ *    from ./userinfo.ts): emitted, but it destroys nothing. The row also holds
+ *    the refresh token, which stays usable, and `cleanupExpired` reaps the row
+ *    when the whole chain has expired. With no delete there is no destroy bound,
+ *    so the emit goes through `firstExpiredTokenSighting`: one row per
+ *    credential per process, however often the same token is presented. The
+ *    in-memory gate resets on restart, so a token still being presented after a
+ *    restart writes one more row.
+ *  - AN INTROSPECTION REFUSED BECAUSE THE ACCOUNT IS DISABLED: also destroys
+ *    nothing (disable stays reversible), so it goes through the same gate under
+ *    its own key: one row per credential per process, not one per request.
  *  - Every OTHER refusal on the grant half of /oauth/token — missing or
  *    mismatched client, bad client secret (on either grant, including the
  *    refresh grant's `OAUTH_REFRESH_CLIENT_AUTH=enforce` refusal), PKCE
@@ -1063,28 +1668,22 @@ function isoOrNull(value: Date | null | undefined): string | null {
  *    leave the row deliberately intact, because disable must stay reversible,
  *    and they already carry a `logger.warn`.
  *
- * THE RESIDUAL ON THAT BOUND, STATED PLAINLY RATHER THAN IMPLIED AWAY: it is
- * one row per destroy ATTEMPT, not per credential. Read-then-delete is not
- * atomic and neither delete reports whether it removed anything —
- * `deleteAccessToken` and `deleteAuthCode` both return void — so N concurrent
- * presentations of the SAME expired credential each read the row before the
- * first delete commits, and each writes a row. /oauth/token is per-edge-IP
- * limited by `rateLimitToken`, /oauth/introspect sits behind the failure
- * limiter plus the RFC 7662 credential gate, and GET /oauth/userinfo now
- * carries the same failure-only limiter (see userinfo.ts) — but that limiter
- * counts failures rather than successes, so a burst of the SAME expired token
- * can still spend a window's worth of destroy-emits before the bucket fills.
- * Emit-first is the half of
- * that trade being kept ON PURPOSE: the record has to survive a delete that
- * throws, which is the case an operator is investigating, and buying
- * exactly-once instead would mean gating the emit on a delete that returns a
- * row count — trading the forensic guarantee for a counting one. So the bound
- * is one BURST per real credential, once, where the same burst wrote zero rows
- * before these emitters existed. Bounding it further needs the prune path on
- * `audit_log`, same as the introspect-active case above.
- *
- * GET /oauth/userinfo has the same destroy-on-expiry branch and emits the same
- * shape, but from ./userinfo.ts — this emitter is private to the token router.
+ * THE RESIDUAL ON THE DESTROY BOUND, STATED PLAINLY RATHER THAN IMPLIED AWAY:
+ * it is one row per destroy ATTEMPT, not per credential. Read-then-delete is
+ * not atomic and neither delete reports whether it removed anything,
+ * `deleteAuthCode` returns void, so N concurrent presentations of the SAME
+ * expired credential each read the row before the first delete commits, and
+ * each writes a row. /oauth/token is per-edge-IP limited by `rateLimitToken`,
+ * but that limiter counts failures rather than successes, so a burst of the
+ * SAME expired code can still spend a window's worth of destroy-emits before
+ * the bucket fills. Emit-first is the half of that trade being kept ON PURPOSE:
+ * the record has to survive a delete that throws, which is the case an operator
+ * is investigating, and buying exactly-once instead would mean gating the emit
+ * on a delete that returns a row count, trading the forensic guarantee for a
+ * counting one. So the bound is one BURST per real credential, once, where the
+ * same burst wrote zero rows before these emitters existed. Bounding it further
+ * needs the prune path on `audit_log`, same as the introspect-active case
+ * above.
  *
  * A FAILURE ROW REUSES THE VERB OF THE OPERATION IT REFUSED (`oauth.token.issue`
  * for a dead authorization code, `oauth.token.refresh` for a dead refresh
@@ -1152,9 +1751,8 @@ function emitTokenLifecycle(
  * public PKCE clients, revocation already requires the token value, and
  * destroying a credential is the safe direction to fail. Bounding that traffic
  * by FAILURE is the substitute, and it has to be by failure rather than by
- * request. `rateLimitToken`, the per-IP limiter already on /oauth/token, would
- * be an outage on it: `trust proxy` is deliberately off, so every caller
- * through the tunnel shares ONE `req.ip` bucket.
+ * request: a request-count budget would refuse a busy client's legitimate
+ * revocations along with everything else from its address.
  *
  * /oauth/introspect now DOES require one (see ./introspection-auth, which
  * carries the RFC 7662 §2.1 reasoning). It keeps this limiter regardless,
@@ -1165,16 +1763,21 @@ function emitTokenLifecycle(
  * matter how often it asks. Only tokens that resolve to nothing — invented,
  * expired, or presented with a client_id they were not issued to — count.
  *
- * THE RESIDUAL, STATED PLAINLY RATHER THAN IMPLIED AWAY: the bucket is still
- * per-IP and `trust proxy` is still off, so failure-only makes legitimate
- * traffic incapable of filling the bucket — it does NOT make the bucket
- * un-fillable. Anyone who can reach these endpoints can spend it with 20
- * invented-token POSTs and hold it there indefinitely, and everyone sharing
- * that source address is refused with them. That is accepted, not solved, and
- * it is only acceptable because the gateway's own traffic no longer arrives
- * here at all: `api-key-oauth.middleware.ts` reads the token row in-process, so
- * no MCP client depends on this endpoint answering. Anything that reintroduces
- * an internal caller must revisit this decision first.
+ * KEYED PER EDGE CLIENT ADDRESS (CF-Connecting-IP), per route; see
+ * getPublicOAuthRateLimitIdentifier in lib/auth-rate-limiter for the keying,
+ * its fallback chain and the tunnel-only-ingress assumption it rests on.
+ * `trust proxy` is off, so `req.ip` alone would be one in-container address
+ * for every caller, and these routes keyed on it until that function moved to
+ * the edge address.
+ *
+ * THE RESIDUAL, STATED PLAINLY: failure-only makes legitimate traffic
+ * incapable of filling a bucket, but a bucket is per source address, so
+ * clients sharing one egress address (an office NAT) share its budget, and a
+ * client over budget is refused even when it then presents a valid token.
+ * That is accepted because the gateway's own traffic no longer arrives here at
+ * all: `api-key-oauth.middleware.ts` reads the token row in-process, so no MCP
+ * client depends on this endpoint answering. Anything that reintroduces an
+ * internal caller must revisit this decision first.
  *
  * Split into check and record on purpose: the check runs BEFORE the database
  * lookup, so refusing costs nothing, and `isCurrentlyLimited` is used rather
@@ -1228,18 +1831,25 @@ tokenRouter.post("/oauth/introspect", async (req, res) => {
     // the right one, and why /oauth/revoke is deliberately left public.
     //
     // Placed AFTER the limiter check and counted as a failure, so anonymous
-    // spraying is bounded by the same budget as unresolvable tokens rather
-    // than being free. The residual is the one already documented on
-    // isPublicOAuthEndpointLimited: the bucket is per-IP with `trust proxy`
-    // off, so it can be held down by anyone who can reach the endpoint. That
-    // was accepted when no legitimate caller depended on this route, and
-    // gating it does not change who depends on it.
+    // requests are bounded by the same per-client budget as unresolvable
+    // tokens rather than being free. The residual is the one already
+    // documented on isPublicOAuthEndpointLimited (clients sharing an egress
+    // address share a budget); it was accepted when no legitimate caller
+    // depended on this route, and gating it does not change who depends on it.
     const credential = await requireIntrospectionCredential(req);
     // A real key refused by its IP policy (migration 0041): 403 with the
     // generic body, and NOT recorded against the failed-lookup limiter, ahead
     // of the invalid-credential branch below, mirroring the data plane. No
     // audit row here: the policy module already wrote the throttled one.
-    if (!credential.ok && credential.reason === "ip_not_allowed") {
+    // A real key whose owner is disabled gets the same answer, for the same
+    // reason (the credential is real, the account behind it is locked out),
+    // matching the data plane's `account_disabled` refusal; the credential
+    // gate has already logged it.
+    if (
+      !credential.ok &&
+      (credential.reason === "ip_not_allowed" ||
+        credential.reason === "account_disabled")
+    ) {
       return res.status(403).json({
         error: "access_denied",
         error_description: CREDENTIAL_NOT_PERMITTED_MESSAGE,
@@ -1275,7 +1885,9 @@ tokenRouter.post("/oauth/introspect", async (req, res) => {
 
     const { token } = req.body;
 
-    if (!token) {
+    // A non-string `token` (a JSON number, object or array) would otherwise
+    // reach the repository lookup and the `startsWith` below and answer 500.
+    if (typeof token !== "string" || token === "") {
       recordPublicOAuthEndpointFailure(req, "introspect");
       return res.status(400).json({
         error: "invalid_request",
@@ -1297,34 +1909,43 @@ tokenRouter.post("/oauth/introspect", async (req, res) => {
     if (Date.now() > tokenData.expires_at.getTime()) {
       // Counted: an expired token is still a token that resolves to nothing,
       // and a caller replaying one indefinitely is the shape being bounded. A
-      // real client hits this at most once, when its own token ages out.
+      // real client stops presenting it once it refreshes.
       recordPublicOAuthEndpointFailure(req, "introspect");
-      // Emitted before the delete, same reasoning as the grant-half branches.
+      // The row is left in place: the refresh token stored with it stays
+      // usable, and `cleanupExpired` reaps the row once the whole chain has
+      // expired. Because nothing is deleted any more, a replay would write a
+      // row every time, so the emit is gated to one row per credential per
+      // process (see `firstExpiredTokenSighting`).
+      //
       // No `httpStatus`: RFC 7662 answers an inactive token with 200 and
       // `{active:false}`, which is the emitter's default.
       //
-      // `refresh_token_expires_at` is in the row deliberately. This delete
-      // takes the WHOLE row, so a refresh token that had not itself expired
-      // dies with the access token — the record has to show what was
-      // destroyed, not just what was asked about.
-      emitTokenLifecycle(req, {
-        action: "oauth.token.introspect",
-        clientId: tokenData.client_id,
-        userId: tokenData.user_id,
-        token,
-        outcome: "failure",
-        detail: {
-          active: false,
-          reason: "access_token_expired",
-          token_type: "access_token",
-          created_at: isoOrNull(tokenData.created_at),
-          expires_at: isoOrNull(tokenData.expires_at),
-          refresh_token_expires_at: isoOrNull(
-            tokenData.refresh_token_expires_at,
-          ),
-        },
-      });
-      await oauthRepository.deleteAccessToken(token);
+      // `refresh_token_expires_at` is in the row deliberately: it says how long
+      // the refresh token stored with this access token stays usable.
+      if (
+        firstExpiredTokenSighting(
+          "oauth.token.introspect",
+          credentialFingerprint(token).sha256,
+        )
+      ) {
+        emitTokenLifecycle(req, {
+          action: "oauth.token.introspect",
+          clientId: tokenData.client_id,
+          userId: tokenData.user_id,
+          token,
+          outcome: "failure",
+          detail: {
+            active: false,
+            reason: "access_token_expired",
+            token_type: "access_token",
+            created_at: isoOrNull(tokenData.created_at),
+            expires_at: isoOrNull(tokenData.expires_at),
+            refresh_token_expires_at: isoOrNull(
+              tokenData.refresh_token_expires_at,
+            ),
+          },
+        });
+      }
       return res.json({
         active: false,
       });
@@ -1357,20 +1978,35 @@ tokenRouter.post("/oauth/introspect", async (req, res) => {
     // Deliberately NOT counted against the failure limiter: the credential is
     // real and was issued by this server, so a relying party asking about it
     // is a legitimate caller doing the right thing. Counting it would let one
-    // locked-out account's still-running client spend the shared per-IP budget
-    // and refuse everyone else — the outage this limiter is shaped to avoid.
+    // locked-out account's still-running client spend the per-address budget
+    // and refuse everyone sharing its address, which this limiter is shaped
+    // to avoid.
     if (await usersRepository.isDisabled(tokenData.user_id)) {
       logger.warn(
         `[oauth] introspect reported inactive reason=disabled client=${tokenData.client_id} user=${tokenData.user_id}`,
       );
-      emitTokenLifecycle(req, {
-        action: "oauth.token.introspect",
-        clientId: tokenData.client_id,
-        userId: tokenData.user_id,
-        token,
-        outcome: "failure",
-        detail: { active: false, reason: "disabled" },
-      });
+      // Like the expired branch, this refusal destroys nothing, so a relying
+      // party that keeps asking about one locked-out account's token would
+      // write a permanent row per request. Same once-per-credential gate, under
+      // its own key so an expired sighting and a disabled sighting of one
+      // credential each get their row. The `logger.warn` above stays per
+      // request. A token whose account is disabled, re-enabled and disabled
+      // again inside one process writes its row once; a restart resets it.
+      if (
+        firstExpiredTokenSighting(
+          "oauth.token.introspect.disabled",
+          credentialFingerprint(token).sha256,
+        )
+      ) {
+        emitTokenLifecycle(req, {
+          action: "oauth.token.introspect",
+          clientId: tokenData.client_id,
+          userId: tokenData.user_id,
+          token,
+          outcome: "failure",
+          detail: { active: false, reason: "disabled" },
+        });
+      }
       return res.json({
         active: false,
       });
@@ -1391,7 +2027,7 @@ tokenRouter.post("/oauth/introspect", async (req, res) => {
       sub: tokenData.user_id,
     });
   } catch (error) {
-    logger.error("Error in OAuth introspect endpoint:", error);
+    logger.error("Error in OAuth introspect endpoint:", describeDbError(error));
     res.status(500).json({
       error: "server_error",
       error_description: "Internal server error",
@@ -1436,8 +2072,9 @@ tokenRouter.post("/oauth/revoke", async (req, res) => {
       return sendPublicOAuthEndpointRateLimited(res, "revoke");
     }
 
-    // Check if body was parsed correctly
-    if (!req.body || typeof req.body !== "object") {
+    // Check if body was parsed correctly. A JSON array is an object to
+    // `typeof` but names no parameters, so it is refused the same way.
+    if (!isParameterObject(req.body)) {
       recordPublicOAuthEndpointFailure(req, "revoke");
       return res.status(400).json({
         error: "invalid_request",
@@ -1445,7 +2082,21 @@ tokenRouter.post("/oauth/revoke", async (req, res) => {
       });
     }
 
-    const { token, client_id } = req.body;
+    // Before any lookup: a token or client_id that is not a single string is
+    // refused with 400 and counted ONCE against this route's failure budget,
+    // like every other refusal here. It used to throw inside the hashed
+    // lookup and answer 500 without being counted, so one address could
+    // repeat it without limit, writing an error line each time.
+    const nonString = firstNonStringParameter(req.body);
+    if (nonString) {
+      recordPublicOAuthEndpointFailure(req, "revoke");
+      return refuseNonStringParameter(res, nonString);
+    }
+
+    const { token, client_id } = req.body as {
+      token?: string;
+      client_id?: string;
+    };
 
     if (!token) {
       recordPublicOAuthEndpointFailure(req, "revoke");
@@ -1520,20 +2171,43 @@ tokenRouter.post("/oauth/revoke", async (req, res) => {
       });
     };
 
+    // Every delete below runs under the token owner's OAuth credential lock
+    // (../../db/repositories/oauth-user-lock), the lock the refresh grant holds
+    // while it rotates. The unlocked lookups only identify the row and its
+    // owner, client and family; that identity is kept while waiting for the
+    // lock, because a refresh of the same row can commit in between. When the
+    // row is gone once the lock is held, the rotation won, so the family it
+    // belongs to is revoked instead, taking the pair that rotation just
+    // inserted. A row-only delete would report success and leave that pair
+    // live.
+    //
     // Try revoking as access token
     const accessTokenData = await oauthRepository.getAccessToken(token);
     if (accessTokenData) {
       if (clientMismatch(accessTokenData.client_id)) {
         return refuseClientMismatch(accessTokenData, "access_token");
       }
-      await oauthRepository.deleteAccessToken(token);
+      const familyRevoked = await oauthRepository.withUserLock(
+        accessTokenData.user_id,
+        async (tx) => {
+          if ((await oauthRepository.deleteAccessToken(token, tx)) > 0) {
+            return null;
+          }
+          return oauthRepository.revokeFamily(accessTokenData.family_id, tx);
+        },
+      );
       emitTokenLifecycle(req, {
         action: "oauth.token.revoke",
         clientId: accessTokenData.client_id,
         userId: accessTokenData.user_id,
         token,
         outcome: "success",
-        detail: { token_type: "access_token" },
+        detail: {
+          token_type: "access_token",
+          ...(familyRevoked === null
+            ? {}
+            : { family_tokens_revoked: familyRevoked }),
+        },
       });
     } else {
       // Try revoking as refresh token
@@ -1542,29 +2216,72 @@ tokenRouter.post("/oauth/revoke", async (req, res) => {
         if (clientMismatch(tokenData.client_id)) {
           return refuseClientMismatch(tokenData, "refresh_token");
         }
-        // The row is in hand from getByRefreshToken, so delete by its stored
-        // hash rather than re-hashing it through deleteAccessToken.
-        await oauthRepository.deleteAccessTokenByHash(tokenData.access_token);
+        const familyRevoked = await oauthRepository.withUserLock(
+          tokenData.user_id,
+          async (tx) => {
+            if ((await oauthRepository.deleteByRefreshToken(token, tx)) > 0) {
+              return null;
+            }
+            return oauthRepository.revokeFamily(tokenData.family_id, tx);
+          },
+        );
         emitTokenLifecycle(req, {
           action: "oauth.token.revoke",
           clientId: tokenData.client_id,
           userId: tokenData.user_id,
           token,
           outcome: "success",
-          detail: { token_type: "refresh_token" },
+          detail: {
+            token_type: "refresh_token",
+            ...(familyRevoked === null
+              ? {}
+              : { family_tokens_revoked: familyRevoked }),
+          },
         });
       } else {
-        // RFC 7009: return success even if token doesn't exist — but count it.
-        // The 200 is what makes this endpoint an unauthenticated oracle worth
-        // spraying, and a caller whose tokens never resolve is not a client.
-        recordPublicOAuthEndpointFailure(req, "revoke");
+        // Not live, but possibly a refresh token its family already rotated
+        // out: a refresh that committed before this request's first lookup
+        // leaves only the marker. Resolving it revokes the family, so a
+        // revoke racing the client's own refresh still ends the grant.
+        // revokeFamily also deletes the family's markers, so a replay of the
+        // same token finds nothing and is counted below like any unknown
+        // token: one audit row per family, not one per request. An access
+        // token that was rotated out is recorded nowhere, so it stays an
+        // unknown token here.
+        const rotated = await oauthRepository.getRotatedRefreshToken(token);
+        if (rotated) {
+          if (clientMismatch(rotated.client_id)) {
+            return refuseClientMismatch(rotated, "refresh_token");
+          }
+          const familyRevoked = await oauthRepository.withUserLock(
+            rotated.user_id,
+            (tx) => oauthRepository.revokeFamily(rotated.family_id, tx),
+          );
+          emitTokenLifecycle(req, {
+            action: "oauth.token.revoke",
+            clientId: rotated.client_id,
+            userId: rotated.user_id,
+            token,
+            outcome: "success",
+            detail: {
+              token_type: "refresh_token",
+              rotated: true,
+              family_tokens_revoked: familyRevoked,
+            },
+          });
+        } else {
+          // RFC 7009: return success even if token doesn't exist — but count it.
+          // The 200 is what makes this endpoint an unauthenticated oracle worth
+          // spraying, and a caller whose tokens never resolve is not a client.
+          recordPublicOAuthEndpointFailure(req, "revoke");
+        }
       }
     }
 
     // RFC 7009 specifies that revocation endpoint should return 200 OK
     res.status(200).send();
   } catch (error) {
-    logger.error("Error in OAuth revoke endpoint:", error);
+    logger.error("Error in OAuth revoke endpoint:", describeDbError(error));
     res.status(500).json({
       error: "server_error",
       error_description: "Internal server error",

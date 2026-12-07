@@ -12,6 +12,7 @@ import {
   sessionsTable,
   usersTable,
 } from "../schema";
+import { lockOAuthUser, type OAuthDbExecutor } from "./oauth-user-lock";
 
 /**
  * Hard ceiling on the admin user listing.
@@ -143,6 +144,26 @@ export function buildUserListQuery(now: Date, limit: number = USER_LIST_LIMIT) {
 }
 
 /**
+ * The provider id better-auth gives an email-and-password account. Every other
+ * `accounts.provider_id` is a single-sign-on provider.
+ */
+const CREDENTIAL_PROVIDER_ID = "credential";
+
+/**
+ * True when the account has at least one single-sign-on login linked to it.
+ * A correlated EXISTS rather than a join so one account with two providers is
+ * still one row.
+ *
+ * The identifiers are written out and aliased, not taken from the column
+ * objects, on purpose: in a single-table SELECT drizzle renders column
+ * references WITHOUT their table, and inside the subquery an unqualified `id`
+ * binds to `accounts.id`, not to the outer user, so the predicate would compare
+ * the wrong columns and quietly match nothing. `"users"."id"` is valid in both
+ * the SELECT and the UPDATE this is used in.
+ */
+const ssoLinkedExists = sql<boolean>`exists (select 1 from "accounts" "sso_account" where "sso_account"."user_id" = "users"."id" and "sso_account"."provider_id" <> ${CREDENTIAL_PROVIDER_ID})`;
+
+/**
  * Accounts whose email equals one of `normalizedEmails` ignoring case, as a
  * query builder so its SQL can be asserted without a database (the same
  * reason `buildUserListQuery` is one). Feeds the boot-time admin converge
@@ -153,6 +174,10 @@ export function buildUserListQuery(now: Date, limit: number = USER_LIST_LIMIT) {
  * created before that, or inserted by hand, can differ from the configured
  * address in case alone. The caller lowercases its own side, and it treats two
  * rows that collapse to one address as ambiguous rather than promoting both.
+ *
+ * `emailVerified`, `disabled` and `ssoLinked` are the facts the promotion
+ * rule needs (see `buildPromoteToAdminQuery`); the caller reads them to say
+ * WHY a named account was not promoted.
  */
 export function buildFindUsersByEmailsQuery(normalizedEmails: string[]) {
   return db
@@ -160,6 +185,9 @@ export function buildFindUsersByEmailsQuery(normalizedEmails: string[]) {
       id: usersTable.id,
       email: usersTable.email,
       role: usersTable.role,
+      emailVerified: usersTable.emailVerified,
+      disabled: usersTable.disabled,
+      ssoLinked: ssoLinkedExists.as("sso_linked"),
     })
     .from(usersTable)
     .where(inArray(sql`lower(${usersTable.email})`, normalizedEmails));
@@ -176,6 +204,15 @@ export function buildFindUsersByEmailsQuery(normalizedEmails: string[]) {
  * Check the configured address again in the UPDATE: another gateway instance
  * can change the account's email after the lookup, and its id alone would
  * then promote an account the configuration no longer names.
+ *
+ * An account is promoted only when it is NOT disabled and either its email
+ * address is verified or a single-sign-on login is linked to it. Naming an
+ * address in the configuration says which account the operator means; it does
+ * not make an unverified self-registration for that address the operator's.
+ * An account whose address nobody has proved, and whose only credential is a
+ * password someone chose at sign-up, stays a member. These predicates are in
+ * the UPDATE itself, not only in the caller's lookup, so an account that
+ * changed state after the lookup is judged on the state it has at the write.
  */
 export function buildPromoteToAdminQuery(
   id: string,
@@ -190,6 +227,8 @@ export function buildPromoteToAdminQuery(
         eq(usersTable.id, id),
         eq(sql`lower(${usersTable.email})`, normalizedEmail),
         ne(usersTable.role, "admin"),
+        eq(usersTable.disabled, false),
+        or(eq(usersTable.emailVerified, true), ssoLinkedExists),
       ),
     )
     .returning({ id: usersTable.id, email: usersTable.email });
@@ -259,9 +298,16 @@ export class UsersRepository {
    * so the caller can see a case-variant collision instead of having one
    * silently chosen for it.
    */
-  async findByEmailsIgnoringCase(
-    normalizedEmails: string[],
-  ): Promise<Array<{ id: string; email: string; role: string }>> {
+  async findByEmailsIgnoringCase(normalizedEmails: string[]): Promise<
+    Array<{
+      id: string;
+      email: string;
+      role: string;
+      emailVerified: boolean;
+      disabled: boolean;
+      ssoLinked: boolean;
+    }>
+  > {
     // `inArray` over an empty list is not a query worth sending.
     if (normalizedEmails.length === 0) return [];
     return await buildFindUsersByEmailsQuery(normalizedEmails);
@@ -270,8 +316,9 @@ export class UsersRepository {
   /**
    * Set one account's role to `admin` if it is not already. Returns the row
    * when this call changed it and undefined when it did not (already an
-   * administrator, no such id, or the address changed), so the caller records
-   * only real changes to accounts the configuration still names.
+   * administrator, no such id, the address changed, or the account is
+   * disabled or neither verified nor SSO-linked), so the caller records only
+   * real changes to accounts the configuration still names.
    */
   async promoteToAdmin(
     id: string,
@@ -315,13 +362,47 @@ export class UsersRepository {
    * and the alternative (defaulting to "enabled") would turn a mid-cascade
    * race into an open door.
    */
-  async isDisabled(id: string): Promise<boolean> {
-    const [user] = await db
+  async isDisabled(
+    id: string,
+    executor: OAuthDbExecutor = db,
+  ): Promise<boolean> {
+    const [user] = await executor
       .select({ disabled: usersTable.disabled })
       .from(usersTable)
       .where(eq(usersTable.id, id));
 
     return user?.disabled ?? true;
+  }
+
+  /**
+   * Whether the sign-in session `sessionId` still exists for `userId` and has
+   * not expired, read from the sessions table itself.
+   *
+   * The consent decision resolves its session through better-auth before it
+   * takes the user's OAuth credential lock, so an administrator's revokeAccess
+   * can commit in between. Re-reading the row under the lock is what makes
+   * the revoke win: revokeAccess deletes sessions under the same lock, so a
+   * decision that waited for it finds no row here and mints no code.
+   */
+  async hasLiveSession(
+    sessionId: string,
+    userId: string,
+    executor: OAuthDbExecutor = db,
+  ): Promise<boolean> {
+    const [row] = await executor
+      .select({ id: sessionsTable.id })
+      .from(sessionsTable)
+      .where(
+        and(
+          eq(sessionsTable.id, sessionId),
+          eq(sessionsTable.userId, userId),
+          // now() is fixed at BEGIN, before an advisory-lock wait. A session
+          // that expired during that wait must not authorize a new code.
+          gt(sessionsTable.expiresAt, sql`clock_timestamp()`),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
   }
 
   /**
@@ -355,8 +436,11 @@ export class UsersRepository {
     id: string,
     disabled: boolean,
     actorUserId: string,
+    // The caller's transaction when it holds one (the account rails lock and
+    // judge the rows in it before this write). Omitted, the pool is used.
+    executor: OAuthDbExecutor = db,
   ): Promise<{ id: string; disabled: boolean } | undefined> {
-    const [updated] = await db
+    const [updated] = await executor
       .update(usersTable)
       .set({
         disabled,
@@ -510,8 +594,11 @@ export class UsersRepository {
    * Returns false when no row matched so the caller can report "not found"
    * rather than a successful delete that deleted nothing.
    */
-  async deleteById(id: string): Promise<boolean> {
-    const deleted = await db
+  async deleteById(
+    id: string,
+    executor: OAuthDbExecutor = db,
+  ): Promise<boolean> {
+    const deleted = await executor
       .delete(usersTable)
       .where(eq(usersTable.id, id))
       .returning({ id: usersTable.id });
@@ -552,14 +639,29 @@ export class UsersRepository {
    * The UI copy states the distinction outright so nobody mistakes one for
    * another.
    */
-  async revokeAccess(id: string): Promise<{
+  async revokeAccess(
+    id: string,
+    // The caller's transaction when it holds one (the account rails judge the
+    // target in it); the work below is then a savepoint of it and commits or
+    // rolls back with the caller's audit row.
+    executor: OAuthDbExecutor = db,
+  ): Promise<{
     sessions_deleted: number;
     oauth_tokens_deleted: number;
     authorization_codes_deleted: number;
     api_keys_deactivated: number;
     m365_tokens_revoked: number;
   }> {
-    return await db.transaction(async (tx) => {
+    return await executor.transaction(async (tx) => {
+      // The user's OAuth credential lock (./oauth-user-lock), taken before any
+      // delete. Every refresh, code redemption and consent approval for this
+      // user takes the same lock and re-reads under it, so one that was in
+      // flight when this started either committed first (and its new row is
+      // deleted below) or runs after this commits and finds nothing to
+      // rotate. Without it a refresh that read its row before these deletes
+      // inserted a fresh pair after them, and "revoke access" was undone.
+      await lockOAuthUser(tx, id);
+
       const sessions = await tx
         .delete(sessionsTable)
         .where(eq(sessionsTable.userId, id))

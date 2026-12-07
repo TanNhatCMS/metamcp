@@ -146,6 +146,8 @@ import type { AuditEvent } from "../../lib/audit/audit-emitter";
 import { setAuditSinkForTesting } from "../../lib/audit/audit-emitter";
 import type { M365UserContext } from "../../lib/m365/request-context";
 import { getM365UserContext } from "../../lib/m365/request-context";
+import { BASE_BUILD_CAPABILITY_HASH } from "../../lib/metamcp/base-build-capabilities.test-util";
+import type { ConsumerIdentity } from "../../lib/metamcp/caller-context";
 import type { CallerContext } from "../../lib/metamcp/caller-context-store";
 import { getCallerContext } from "../../lib/metamcp/caller-context-store";
 import {
@@ -319,6 +321,80 @@ describe("recoverPersistedSession — succeeds against a row reapIdleSession lea
 
     const result = await recoverPersistedSession(sessionId, authReq);
     expect(result.status).toBe("auth_failed");
+  });
+});
+
+describe("recoverPersistedSession: a row another process of the base build persisted (capability-hash path)", () => {
+  // A restart onto a new build always changes the boot id, so whether the
+  // sessions it persisted survive depends on the capability hash alone. The
+  // gateway kept advertising prompts and resources (answered locally, never
+  // relayed) so that rows stamped by the 8815f6b capability set still match.
+  const OTHER_BOOT = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+  const rawToken = "test-api-key-value";
+
+  function baseBuildRow(sessionId: string, capabilityHash: string) {
+    return {
+      session_id: sessionId,
+      namespace_uuid: "ns-1",
+      endpoint_name: "ep-1",
+      auth_principal: hashAuthPrincipal(rawToken, "api_key"),
+      auth_method: "api_key",
+      init_params: {},
+      created_at: new Date(),
+      last_seen_at: new Date(),
+      gateway_boot_id: OTHER_BOOT,
+      capability_hash: capabilityHash,
+    };
+  }
+
+  const authReq = () =>
+    fakeAuthReq({
+      namespaceUuid: "ns-1",
+      endpointName: "ep-1",
+      authMethod: "api_key",
+      headers: { "x-api-key": rawToken },
+    });
+
+  // A refused recovery never consumes the queued getServer answer, and the
+  // file-wide vi.clearAllMocks() does not drop queued answers, so a failure
+  // here would otherwise hand that instance to the next describe's tests.
+  afterEach(() => {
+    (metaMcpServerPool.getServer as ReturnType<typeof vi.fn>).mockReset();
+    (mcpSessionsRepository.findById as ReturnType<typeof vi.fn>).mockReset();
+  });
+
+  it("recovers it without asking the client to re-initialize", async () => {
+    const sessionId = "sess-base-build";
+    expect(GATEWAY_BOOT_ID).not.toBe(OTHER_BOOT);
+    (
+      mcpSessionsRepository.findById as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce(
+      baseBuildRow(sessionId, BASE_BUILD_CAPABILITY_HASH),
+    );
+    const fakeServerInstance = {
+      server: { connect: vi.fn().mockResolvedValue(undefined) },
+      cleanup: vi.fn().mockResolvedValue(undefined),
+      handlerContext: {} as Record<string, unknown>,
+    };
+    (
+      metaMcpServerPool.getServer as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce(fakeServerInstance);
+
+    const result = await recoverPersistedSession(sessionId, authReq());
+
+    expect(result.status).toBe("recovered");
+    expect(fakeServerInstance.server.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("contrast: the same row stamped with another capability set is refused before any instance is built", async () => {
+    (
+      mcpSessionsRepository.findById as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce(baseBuildRow("sess-other-caps", "0".repeat(64)));
+
+    const result = await recoverPersistedSession("sess-other-caps", authReq());
+
+    expect(result.status).toBe("not_found");
+    expect(metaMcpServerPool.getServer).not.toHaveBeenCalled();
   });
 });
 
@@ -654,6 +730,54 @@ describe("dispatchTracked — in-flight guard around a long-lived dispatch (item
     ).rejects.toThrow("boom");
 
     expect(publicSessionSweeper.getInFlight(sessionId)).toBe(0);
+  });
+
+  it("hands the transport a body the route already read, and nothing otherwise", async () => {
+    // A session-less initialize is read by the route to decide it may open a
+    // session; the transport must get that body rather than read a spent
+    // stream. Every other dispatch leaves the read to the transport.
+    const sessionId = "sess-parsed-body";
+    publicSessionSweeper.beginTracking(sessionId);
+    const handleRequest = vi.fn().mockResolvedValue(undefined);
+    const fakeTransport = {
+      handleRequest,
+    } as unknown as StreamableHTTPServerTransport;
+    const fakeReq = {} as express.Request;
+    const fakeRes = {} as express.Response;
+    const body = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "parsed-body-client", version: "0.0.0" },
+      },
+    };
+
+    await dispatchTracked(
+      fakeAuthReq(),
+      fakeTransport,
+      fakeReq,
+      fakeRes,
+      sessionId,
+      { name: "test-consumer" },
+      body,
+    );
+    await dispatchTracked(
+      fakeAuthReq(),
+      fakeTransport,
+      fakeReq,
+      fakeRes,
+      sessionId,
+    );
+
+    expect(handleRequest.mock.calls).toEqual([
+      [fakeReq, fakeRes, body],
+      [fakeReq, fakeRes, undefined],
+    ]);
+    expect(publicSessionSweeper.getInFlight(sessionId)).toBe(0);
+    publicSessionSweeper.forget(sessionId);
   });
 });
 
@@ -1696,7 +1820,7 @@ describe("caller binding — request-scoped store (the audited source)", () => {
   async function dispatchAndCaptureCaller(
     authReq: ApiKeyAuthenticatedRequest,
     sessionId: string,
-    clientName?: string,
+    consumer?: ConsumerIdentity,
   ): Promise<CallerContext | undefined> {
     publicSessionSweeper.beginTracking(sessionId);
     const captured: { caller: CallerContext | undefined } = {
@@ -1708,7 +1832,7 @@ describe("caller binding — request-scoped store (the audited source)", () => {
       {} as express.Request,
       {} as express.Response,
       sessionId,
-      clientName,
+      consumer,
     );
     return captured.caller;
   }
@@ -1723,7 +1847,7 @@ describe("caller binding — request-scoped store (the audited source)", () => {
         auditRequestId: "req-aaaa",
       }),
       "sess-binding-1",
-      "example connector",
+      { name: "example connector" },
     );
 
     expect(caller).toEqual({
@@ -1767,7 +1891,7 @@ describe("caller binding — request-scoped store (the audited source)", () => {
         auditRequestId: "req-first",
       }),
       "sess-binding-shared",
-      "example connector",
+      { name: "example connector" },
     );
     const second = await dispatchAndCaptureCaller(
       fakeAuthReq({
@@ -1777,7 +1901,7 @@ describe("caller binding — request-scoped store (the audited source)", () => {
         auditRequestId: "req-second",
       }),
       "sess-binding-shared",
-      "other consumer",
+      { name: "other consumer" },
     );
 
     expect(first?.requestId).toBe("req-first");
@@ -1785,6 +1909,31 @@ describe("caller binding — request-scoped store (the audited source)", () => {
     expect(second?.apiKeyUuid).toBeUndefined();
     expect(second?.userId).toBe("oauth-user-9");
     expect(second?.callerIp).toBe("198.51.100.4");
+  });
+
+  it("carries this request's X-MCP-Actor into the dispatch, where the pooled client reads it", async () => {
+    // Operator clients send the header on every request to the public
+    // endpoint; before this the binding dropped it and no backend saw it.
+    const first = await dispatchAndCaptureCaller(
+      fakeAuthReq({
+        authMethod: "api_key",
+        apiKeyUuid: "3f7f8a1e-0000-4000-8000-000000000001",
+        headers: { "x-mcp-actor": " tech.one@example.com " },
+      }),
+      "sess-binding-actor",
+    );
+    const second = await dispatchAndCaptureCaller(
+      fakeAuthReq({
+        authMethod: "api_key",
+        apiKeyUuid: "3f7f8a1e-0000-4000-8000-000000000001",
+        headers: {},
+      }),
+      "sess-binding-actor",
+    );
+
+    expect(first?.assertedActor).toBe("tech.one@example.com");
+    // The next request on the same session asserted nothing and gets nothing.
+    expect(second?.assertedActor).toBeUndefined();
   });
 
   it("leaves the store empty outside a dispatch", async () => {
@@ -1928,10 +2077,15 @@ describe("caller binding — the POST route stamps the instance it serves", () =
 
   /**
    * Drive one POST through the real router. The transport's own answer is
-   * irrelevant here (no MCP handshake is performed, so it refuses the body) —
-   * what is under test is the stamp the route applies before dispatching.
+   * irrelevant here (the pooled server is a stub, so nothing answers the
+   * JSON-RPC); what is under test is the stamp the route applies before
+   * dispatching.
    */
-  const post = (headers: Record<string, string> = {}) =>
+  const post = (
+    headers: Record<string, string> = {},
+    body: unknown = { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    signal?: AbortSignal,
+  ) =>
     fetch(`${baseUrl}/metamcp/ep-1/mcp`, {
       method: "POST",
       headers: {
@@ -1939,7 +2093,8 @@ describe("caller binding — the POST route stamps the instance it serves", () =
         accept: "application/json, text/event-stream",
         ...headers,
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      body: JSON.stringify(body),
+      signal,
     });
 
   it("stamps the instance it acquires for a NEW session", async () => {
@@ -1947,7 +2102,23 @@ describe("caller binding — the POST route stamps the instance it serves", () =
       metaMcpServerPool.getServer as ReturnType<typeof vi.fn>
     ).mockResolvedValueOnce(instance);
 
-    await post();
+    // An initialize: only a request that can open a session acquires an
+    // instance; anything else is answered before admission.
+    const abort = new AbortController();
+    const response = await post(
+      {},
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "stamp-client", version: "0.0.0" },
+        },
+      },
+      abort.signal,
+    );
 
     expect(instance.handlerContext).toMatchObject({
       clientName: "test-consumer",
@@ -1957,6 +2128,12 @@ describe("caller binding — the POST route stamps the instance it serves", () =
       callerIp: "203.0.113.7",
       requestId: "req-route",
     });
+    // The stub server never answers the initialize stream: drop it and the
+    // session it opened.
+    abort.abort();
+    const sessionId = response.headers.get("mcp-session-id");
+    expect(sessionId).toBeTruthy();
+    await cleanupSession(sessionId as string);
   });
 
   it("re-stamps the pooled instance on a subsequent POST rather than leaving the initialize request's values", async () => {
@@ -2261,9 +2438,10 @@ describe("POST /:endpoint/mcp -- a forced 500 answers the constant body, not the
   });
 
   it("returns the constant internal-error body with no error text, session id or endpoint name", async () => {
-    // New-session POST (no Mcp-Session-Id): pool acquisition returns nothing,
-    // so the route throws before writing a header and the terminal handler
-    // answers the constant body.
+    // New-session POST (no Mcp-Session-Id) carrying an initialize, the only
+    // request that is admitted: pool acquisition returns nothing, so the
+    // route throws before writing a header and the terminal handler answers
+    // the constant body.
     (
       metaMcpServerPool.getServer as ReturnType<typeof vi.fn>
     ).mockResolvedValueOnce(undefined);
@@ -2278,7 +2456,11 @@ describe("POST /:endpoint/mcp -- a forced 500 answers the constant body, not the
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: {},
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "forced-500-client", version: "0.0.0" },
+        },
       }),
     });
     const body = await response.text();

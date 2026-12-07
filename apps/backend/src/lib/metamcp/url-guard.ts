@@ -85,6 +85,15 @@ export const MCP_URL_HAS_NO_HOST =
 export const REDIRECT_TARGET_NOT_PARSABLE =
   "The MCP server URL redirected to a target that is not a valid URL.";
 
+/**
+ * A 307 or 308 to another origin for a request that carries a body, refused.
+ * Those statuses replay the method and the body, and the body is the caller's
+ * request (a tool call's arguments), which belongs to the destination the
+ * caller chose, not to wherever that destination points next.
+ */
+export const CROSS_ORIGIN_BODY_REDIRECT_REFUSED =
+  "The MCP server URL redirected a request across origins, and its request body is not resent to another origin.";
+
 /** A redirect chain that never terminates is refused rather than followed. */
 export const TOO_MANY_REDIRECTS =
   "The MCP server URL redirected too many times.";
@@ -480,7 +489,7 @@ const allowedHostsFromEnv = (): ReadonlySet<string> =>
  * itself; `dns.resolve*` queries DNS directly and would happily call a host
  * public that the hosts file points at an internal address.
  */
-const resolveHost = async (hostname: string): Promise<string[]> => {
+export const resolveHost = async (hostname: string): Promise<string[]> => {
   const records = await dnsLookup(hostname, { all: true, verbatim: true });
   return records.map((record) => record.address);
 };
@@ -492,6 +501,13 @@ export interface McpUrlGuardOptions {
   allowedHosts?: Iterable<string>;
   /** Transport seam for `createGuardedFetch`. Production uses undici's fetch. */
   baseFetch?: PinnedFetch;
+  /**
+   * Optional positive-integer bound for cached pinned agents. A process-wide
+   * fetcher can see indefinitely many DNS address sets, even for one URL;
+   * evict its least-recently-used agent with a graceful close so active
+   * responses finish. Omitted keeps existing transport lifetimes unchanged.
+   */
+  maxPinnedAgents?: number;
   /**
    * The ONE origin at which an allowlist entry may apply — the URL the
    * operator typed, already validated by the route. Every other destination
@@ -527,6 +543,28 @@ export interface McpUrlGuardOptions {
    */
   refuseCrossOriginRedirect?: boolean;
   /**
+   * Follow redirects at all. Defaults to true; `false` hands a 3xx answer back
+   * to the caller unfollowed (no second request, no re-validation of a
+   * Location, the body still capped). For a fetch whose only legitimate answer
+   * is the document at the URL it was given: the OAuth client metadata
+   * document fetch treats any redirect as a refusal, because a redirect is the
+   * cheapest way to make an allowlisted URL name some other host's content.
+   * `refuseCrossOriginRedirect` cannot express that, it still follows
+   * same-origin hops. Every other transport keeps the default.
+   */
+  followRedirects?: boolean;
+  /**
+   * Headers that speak for the caller of ONE executing request, deleted when a
+   * redirect rewrites that request into a bodyless GET (a 303, or a 301 or 302
+   * after a POST). The pooled data plane passes `x-umbrella-user-id`: the
+   * verified caller is set only on a POST that executes backend code
+   * (`verified-caller.ts`), and the GET a same-origin redirect produces
+   * executes nothing on that caller's behalf, so it must not carry their
+   * identity. 307 and 308 replay the same method and body, so the header
+   * stays. Found by the Sol review of PR #238 (2026-11-07).
+   */
+  dropOnMethodRewriteHeaders?: readonly string[];
+  /**
    * Hard ceiling on the bytes read from a single response body before the
    * request is aborted, guarding the gateway against a hostile or misbehaving
    * upstream that streams an unbounded response. Defaults to
@@ -543,6 +581,86 @@ export interface McpUrlGuardOptions {
    * bounds a hung or stalled upstream without that regression.
    */
   requestTimeoutMs?: number;
+  /**
+   * Header names (lowercase) this fetch sends only to an INTERNAL destination,
+   * by the same `isInternalTarget` classification that gates the gateway trust
+   * header, and deletes on every other hop. The pooled data plane passes the
+   * caller-asserted `x-mcp-actor` (`asserted-actor.ts`): an operator's address
+   * belongs on our own backends' audit rows, not with a third-party MCP server
+   * someone configured. Unset by default, so the Inspector's #139 passthrough
+   * is unchanged.
+   */
+  internalOnlyHeaders?: readonly string[];
+  /**
+   * A per-request credential this fetch mints and attaches only on a hop whose
+   * destination is PROVEN internal by its resolved, pinned addresses. See
+   * `InternalOnlyCredentials`. Setting it also refuses every cross-origin
+   * redirect, whatever `refuseCrossOriginRedirect` says. Unset by default.
+   */
+  internalOnlyCredentials?: InternalOnlyCredentials;
+}
+
+/**
+ * The request a hop is about to send, as a credential source sees it: the
+ * method and body after any redirect rewrite.
+ */
+export interface GuardedHopRequest {
+  method: string;
+  body: RequestInit["body"];
+}
+
+/**
+ * A credential that speaks for one person and may only ever reach one of our
+ * own backends: the m365 injection's per-user Graph token and the user id
+ * beside it (`lib/m365/injected-fetch.ts`).
+ *
+ * WHY IT LIVES IN THE GUARD. Only the guard knows where a hop actually goes:
+ * it resolves the host, validates every address and pins the socket to them.
+ * A wrapper outside it can only see the URL text, so it would have to mint
+ * before the destination is known, or resolve the name a second time and send
+ * through an unpinned connection, which DNS can answer differently. Here the
+ * credential is minted after the hop's destination is validated and pinned,
+ * and only when that destination is internal.
+ *
+ * THE RULE, per hop (hop 0 and every redirect):
+ *  1. Every name in `headerNames` is deleted, whatever put it there: a stored
+ *     server-row header, the transport's connection-level bearer, a previous
+ *     hop.
+ *  2. If the hop's destination is internal by ADDRESS (it resolved, every
+ *     address is an internal-service range, and the socket is pinned to those
+ *     addresses), `forInternalHop` is asked for the headers to set, and may
+ *     mint.
+ *  3. Otherwise `forInternalHop` is not called, so nothing is minted, and the
+ *     request goes out without the credential. That includes a host on the
+ *     `MCP_PROXY_URL_ALLOWED_HOSTS` allowlist: it is trusted by NAME, never
+ *     resolved or pinned here, so nothing proves where its connection lands.
+ *     `isInternalTarget` reads such a host as internal for the gateway trust
+ *     header; this rule deliberately does not.
+ * A redirect that rewrites a POST into a GET (303, or 301/302 after a POST)
+ * reaches step 2 with the GET and no body, so a credential that is only for
+ * executing requests is not set on it. A same-origin 307 or 308 replays the
+ * POST, so it is set again for the new hop if that hop is internal. A
+ * cross-origin redirect is refused before any of this runs.
+ */
+export interface InternalOnlyCredentials {
+  /** Header names (lowercase) this source owns on every hop. */
+  readonly headerNames: readonly string[];
+  /**
+   * The headers to set on an address-proven internal hop, or undefined for
+   * none. May throw to refuse the request; the error reaches the caller and
+   * nothing is sent for this hop.
+   */
+  readonly forInternalHop: (
+    request: GuardedHopRequest,
+  ) => Promise<Record<string, string> | undefined>;
+  /**
+   * Called instead of `forInternalHop` on any other hop, for diagnostics.
+   * Must not mint or throw.
+   */
+  readonly onWithheld?: (
+    request: GuardedHopRequest,
+    reason: "not_internal" | "not_pinned",
+  ) => void;
 }
 
 /**
@@ -567,7 +685,8 @@ export interface ValidatedMcpTarget {
 /**
  * The header the gateway stamps on an upstream request to prove the request
  * came from the gateway itself, not from something that merely reached a
- * backend's port. A backend that enforces it can refuse everything without it.
+ * backend's port. A backend that requires it refuses requests without it,
+ * apart from its own open paths such as `/health`.
  * Header names are case-insensitive on the wire and `Headers` stores them
  * lowercased, which is why the constant is lowercase and the tests read it back
  * that way; it is the `X-Gateway-Auth` header.
@@ -589,8 +708,11 @@ const MIN_GATEWAY_BACKEND_SECRET_BYTES = 32;
  * Read per call rather than captured at import, matching every other env read
  * in this module, so a value can be corrected without a rebuild and varied by a
  * test. A value shorter than the minimum FAILS CLOSED to `too_short` rather
- * than shipping a guessable credential: the staged-rollout default is to send
- * nothing, and a truncated secret must not silently opt into sending a weak one.
+ * than shipping a guessable credential: with no usable secret the gateway sends
+ * no header, and a truncated secret must not silently opt into sending a weak
+ * one. Backends that require the header refuse those requests either way, so
+ * an unusable secret shows up as refused upstream calls, which is why it is
+ * also announced at boot (`warnIfGatewayBackendSecretUnset`).
  */
 const readGatewayBackendSecret = (): {
   value?: string;
@@ -618,8 +740,10 @@ const gatewayBackendSecret = (): string | undefined =>
 
 /**
  * Log ONE warning at boot when the gateway backend secret is not usable, so a
- * staged rollout (backends deployed permissive, gateway not yet stamping) is
- * visible in the boot log rather than silent.
+ * gateway that is not stamping the header is visible in the boot log rather
+ * than silent. Backends that require the header refuse every request without
+ * it apart from their open paths, so without this line the first sign would be
+ * upstream tools failing with 401s.
  *
  * Never logs the value; there is none worth logging in either branch, and the
  * `unset` and `too_short` cases are distinguished so a truncated secret is not
@@ -634,14 +758,24 @@ export const warnIfGatewayBackendSecretUnset = (): void => {
   const { reason } = readGatewayBackendSecret();
   if (reason === "unset") {
     logger.warn(
-      "GATEWAY_BACKEND_SECRET is not set: upstream requests to internal backends carry no gateway trust header (staged rollout). Set it once the backends enforce it.",
+      "GATEWAY_BACKEND_SECRET is not set: upstream requests to internal backends carry no gateway trust header, and backends that require it refuse them. Set the same value the backends are configured with.",
     );
   } else if (reason === "too_short") {
     logger.warn(
-      `GATEWAY_BACKEND_SECRET is shorter than ${MIN_GATEWAY_BACKEND_SECRET_BYTES} bytes and is being ignored: no gateway trust header will be sent. Set a value of at least ${MIN_GATEWAY_BACKEND_SECRET_BYTES} bytes.`,
+      `GATEWAY_BACKEND_SECRET is shorter than ${MIN_GATEWAY_BACKEND_SECRET_BYTES} bytes and is being ignored: no gateway trust header will be sent, and backends that require it refuse those requests. Set a value of at least ${MIN_GATEWAY_BACKEND_SECRET_BYTES} bytes.`,
     );
   }
 };
+
+/**
+ * Whether one resolved address is an internal-service range: blocked under the
+ * strict posture yet permitted under `allowPrivate`. The per-address half of
+ * `isInternalTarget`, exported for a caller that has to judge each address of
+ * an answer on its own (the Inspector proxy's registered-server resolver).
+ */
+export const isInternalAddress = (address: string): boolean =>
+  isBlockedSsrfAddress(address, false) !== null &&
+  isBlockedSsrfAddress(address, true) === null;
 
 /**
  * Whether the guard classifies a validated target as an INTERNAL destination,
@@ -651,20 +785,15 @@ export const warnIfGatewayBackendSecretUnset = (): void => {
  * by NAME (the `MCP_PROXY_URL_ALLOWED_HOSTS` escape hatch exists only for a
  * backend fronted on a private address), so it is internal by operator
  * designation. Otherwise a target is internal exactly when EVERY resolved
- * address is an internal-service range: blocked under the strict posture yet
- * permitted under `allowPrivate`. Deriving that from the one range table rather
- * than a second copy of it means metadata / CGNAT / multicast / reserved
- * (blocked under both postures) and public addresses (allowed under both) are
- * both correctly external, and this classification cannot drift from the SSRF
- * check it rides on.
+ * address is an internal-service range (`isInternalAddress`). Deriving that
+ * from the one range table rather than a second copy of it means metadata /
+ * CGNAT / multicast / reserved (blocked under both postures) and public
+ * addresses (allowed under both) are both correctly external, and this
+ * classification cannot drift from the SSRF check it rides on.
  */
 export const isInternalTarget = (target: ValidatedMcpTarget): boolean => {
   if (target.addresses.length === 0) return true;
-  return target.addresses.every(
-    (address) =>
-      isBlockedSsrfAddress(address, false) !== null &&
-      isBlockedSsrfAddress(address, true) === null,
-  );
+  return target.addresses.every(isInternalAddress);
 };
 
 /**
@@ -689,6 +818,54 @@ const applyGatewayTrustHeader = (
   if (secret && isInternalTarget(target)) {
     headers.set(GATEWAY_BACKEND_AUTH_HEADER, secret);
   }
+};
+
+/**
+ * Delete the caller's internal-only headers (`internalOnlyHeaders`) when the
+ * hop's destination is not internal. Re-run per hop beside the trust header,
+ * for the same reason: a redirect can change the destination's status.
+ */
+const dropInternalOnlyHeaders = (
+  headers: Headers,
+  target: ValidatedMcpTarget,
+  names: readonly string[] | undefined,
+): void => {
+  if (!names || names.length === 0 || isInternalTarget(target)) return;
+  for (const name of names) headers.delete(name);
+};
+
+/**
+ * Whether a hop's destination is internal by its resolved, pinned addresses:
+ * at least one address, and every one an internal-service range. Stricter
+ * than `isInternalTarget`, which also accepts an allowlisted host trusted by
+ * name (no addresses, no pin). See `InternalOnlyCredentials`.
+ */
+export const isAddressProvenInternal = (target: ValidatedMcpTarget): boolean =>
+  target.addresses.length > 0 && isInternalTarget(target);
+
+/**
+ * Apply `InternalOnlyCredentials` to one hop: strip its headers, then set them
+ * only for an address-proven internal destination. Re-run per hop beside the
+ * trust header.
+ */
+const applyInternalOnlyCredentials = async (
+  headers: Headers,
+  target: ValidatedMcpTarget,
+  request: GuardedHopRequest,
+  credentials: InternalOnlyCredentials | undefined,
+): Promise<void> => {
+  if (!credentials) return;
+  for (const name of credentials.headerNames) headers.delete(name);
+  if (!isAddressProvenInternal(target)) {
+    credentials.onWithheld?.(
+      request,
+      target.addresses.length === 0 ? "not_pinned" : "not_internal",
+    );
+    return;
+  }
+  const values = await credentials.forInternalHop(request);
+  if (!values) return;
+  for (const [name, value] of Object.entries(values)) headers.set(name, value);
 };
 
 /**
@@ -788,6 +965,13 @@ export const assertPublicMcpUrl = async (
  * socket, so the hostname it is handed is ignored entirely and the connection
  * cannot land anywhere the check above did not clear. Everything else about
  * the request still derives from the URL, `Host` and the TLS SNI included.
+ *
+ * The callback MUST be asynchronous, like the real `dns.lookup`. Answered
+ * synchronously, a connect() that fails inside the syscall (ENETUNREACH to an
+ * AAAA answer in a container without IPv6) destroys the socket before
+ * `tls.connect` returns: `setServername` then throws on the null handle,
+ * undici never receives the socket to attach its 'error' listener, and the
+ * socket's queued error crashes the process.
  */
 const pinnedLookup =
   (addresses: string[]) =>
@@ -804,11 +988,13 @@ const pinnedLookup =
       address,
       family: address.includes(":") ? 6 : 4,
     }));
-    if (options?.all) {
-      callback(null, entries);
-      return;
-    }
-    callback(null, entries[0].address, entries[0].family);
+    process.nextTick(() => {
+      if (options?.all) {
+        callback(null, entries);
+        return;
+      }
+      callback(null, entries[0].address, entries[0].family);
+    });
   };
 
 /** Undici dispatcher timeouts, applied to the pinned Agent. */
@@ -1041,9 +1227,17 @@ export const createGuardedFetch = (
     headersTimeout: timeoutMs,
     bodyTimeout: timeoutMs,
   };
+  const agentLimit = options.maxPinnedAgents;
+  if (
+    agentLimit !== undefined &&
+    (!Number.isInteger(agentLimit) || agentLimit < 1)
+  ) {
+    throw new Error("maxPinnedAgents must be a positive integer");
+  }
 
   /**
-   * One dispatcher per validated address set, for the life of this transport.
+   * One dispatcher per cached validated address set, for the life of this
+   * transport unless `maxPinnedAgents` evicts it.
    * Rebuilding an Agent per request would throw away connection reuse, which
    * on the streamable-HTTP transport is a TLS handshake for every JSON-RPC
    * message. Keyed by the addresses, so a host that legitimately moves gets a
@@ -1057,7 +1251,19 @@ export const createGuardedFetch = (
     let agent = agents.get(key);
     if (!agent) {
       agent = createPinnedAgent(addresses, timeouts);
-      agents.set(key, agent);
+    }
+    // A hit becomes most recent too: a DNS answer that alternates between
+    // common pins should retain their pools instead of evicting a hot one.
+    agents.delete(key);
+    agents.set(key, agent);
+    if (agentLimit !== undefined && agents.size > agentLimit) {
+      const oldest = agents.entries().next().value;
+      if (oldest) {
+        agents.delete(oldest[0]);
+        void oldest[1].close().catch((error: unknown) => {
+          logger.warn("MCP proxy pinned agent could not be closed:", error);
+        });
+      }
     }
     return agent;
   };
@@ -1092,6 +1298,15 @@ export const createGuardedFetch = (
     // it is dialled; re-evaluated per hop below because a redirect can change
     // the destination's internal/external status.
     applyGatewayTrustHeader(headers, target);
+    dropInternalOnlyHeaders(headers, target, options.internalOnlyHeaders);
+    // Minted only now, after hop 0's destination is validated and its pin
+    // chosen, and only when that destination is internal by address.
+    await applyInternalOnlyCredentials(
+      headers,
+      target,
+      { method, body },
+      options.internalOnlyCredentials,
+    );
 
     for (let hop = 0; ; hop += 1) {
       const response = await baseFetch(
@@ -1111,8 +1326,10 @@ export const createGuardedFetch = (
         ? response.headers.get("location")
         : null;
       // Only the final (non-redirect) body is capped; redirect bodies are
-      // drained below.
-      if (!location) {
+      // drained below. With `followRedirects: false` the 3xx itself is the
+      // final answer, so it is returned (and capped) like any other response
+      // and the caller sees the status.
+      if (!location || options.followRedirects === false) {
         return capResponseBody(response, maxBytes, () => controller.abort());
       }
 
@@ -1139,8 +1356,11 @@ export const createGuardedFetch = (
       // followed with credentials stripped. A trusted internal backend never
       // redirects the gateway elsewhere, so one that tries is the SSRF hop this
       // closes; same-origin redirects still fall through and are re-validated.
+      // A request carrying a person's credential never follows a redirect to
+      // another origin, whatever the posture says (InternalOnlyCredentials).
       if (
-        options.refuseCrossOriginRedirect &&
+        (options.refuseCrossOriginRedirect ||
+          options.internalOnlyCredentials !== undefined) &&
         nextUrl.origin !== target.url.origin
       ) {
         logger.warn(
@@ -1149,19 +1369,42 @@ export const createGuardedFetch = (
         throw new Error(CROSS_ORIGIN_REDIRECT_REFUSED);
       }
 
-      const next = await assertPublicMcpUrl(nextUrl, laterHopOptions);
-
-      if (
+      const rewritesToGet =
         response.status === 303 ||
         ((response.status === 301 || response.status === 302) &&
           method !== "GET" &&
-          method !== "HEAD")
+          method !== "HEAD");
+
+      // A redirect that would resend the request body to another origin is
+      // refused before that origin is resolved or dialled. Same-origin hops
+      // replay it as before, and a hop that becomes a bodyless GET carries no
+      // body. This is the by-url Inspector path's posture: it follows
+      // cross-origin redirects (credentials dropped) but never forwards a
+      // JSON-RPC body with them. It costs the http-to-https upgrade of a POST
+      // on that path; the admin types the https URL instead.
+      if (
+        !rewritesToGet &&
+        body !== undefined &&
+        body !== null &&
+        nextUrl.origin !== target.url.origin
       ) {
+        logger.warn(
+          "MCP proxy remote URL refused: cross-origin redirect would resend the request body",
+        );
+        throw new Error(CROSS_ORIGIN_BODY_REDIRECT_REFUSED);
+      }
+
+      const next = await assertPublicMcpUrl(nextUrl, laterHopOptions);
+
+      if (rewritesToGet) {
         // The rewrite every HTTP client performs: the follow-up is a plain GET
         // carrying no body.
         method = "GET";
         body = undefined;
         for (const name of BODY_HEADERS) headers.delete(name);
+        // The GET is not the request the caller's identity was set for.
+        for (const name of options.dropOnMethodRewriteHeaders ?? [])
+          headers.delete(name);
       } else if (
         body !== undefined &&
         body !== null &&
@@ -1176,11 +1419,9 @@ export const createGuardedFetch = (
       }
 
       if (next.url.origin !== target.url.origin) {
-        // The body is deliberately still replayed across an origin change on a
-        // 307/308. It is a JSON-RPC message, not a credential — the credentials
-        // are in the headers, and those are dropped here. Refusing instead
-        // would break a legitimate http->https upgrade mid-session, which is
-        // the common cross-origin redirect in practice.
+        // Only a bodyless request reaches here across an origin change (a body
+        // is refused above, or was dropped by a method rewrite), so this strips
+        // the credentials from a GET such as the SSE stream.
         headers = new Headers(
           [...headers.entries()].filter(([name]) =>
             FORWARDABLE_ON_ORIGIN_CHANGE.has(name),
@@ -1192,6 +1433,17 @@ export const createGuardedFetch = (
       // (idempotent), and a cross-origin redirect just dropped it above, so it
       // is re-added only if the new destination is itself internal.
       applyGatewayTrustHeader(headers, next);
+      dropInternalOnlyHeaders(headers, next, options.internalOnlyHeaders);
+      // Re-decided for the new hop with its own (re-resolved, re-pinned)
+      // destination and the method and body it will actually send: a GET
+      // produced by a method rewrite carries none, a 307/308 replay of the
+      // POST carries it again only if this hop is internal.
+      await applyInternalOnlyCredentials(
+        headers,
+        next,
+        { method, body },
+        options.internalOnlyCredentials,
+      );
       target = next;
     }
   };

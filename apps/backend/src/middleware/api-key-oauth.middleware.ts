@@ -1,6 +1,7 @@
 import { DatabaseEndpoint } from "@repo/zod-types";
 import express from "express";
 
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import { ApiKeysRepository } from "../db/repositories/api-keys.repo";
@@ -11,6 +12,7 @@ import {
   type ApiKeyIpCheck,
   CREDENTIAL_NOT_PERMITTED_MESSAGE,
 } from "../lib/api-key-ip-policy";
+import { decideAnonymousDenialRow } from "../lib/audit/anonymous-denial-budget";
 import {
   type AuditActorType,
   auditRequestContext,
@@ -28,9 +30,10 @@ import {
   getAuthRateLimitIdentifier,
 } from "../lib/auth-rate-limiter";
 import { resolveClientIp } from "../lib/client-ip";
+import { findDisabledIdentity } from "../lib/disabled-identity";
 import {
   ENDPOINT_ACCESS_DENIED_MESSAGE,
-  isOAuthUserAllowedOnEndpoint,
+  isUserAllowedOnEndpoint,
   recordAccessDenial,
 } from "../lib/endpoint-access-control";
 import { GRANTED_OAUTH_SCOPE } from "../routers/oauth/utils";
@@ -56,6 +59,15 @@ export interface ApiKeyAuthenticatedRequest
   // fail-closes. Consumed ONLY by the streamable-http m365 context gate.
   apiKeyActsAsUserId?: string;
   oauthUserId?: string; // For OAuth-authenticated requests
+  // The OAuth client the presented access token was issued to
+  // (`oauth_access_tokens.client_id`). With `authMethod` and `apiKeyUuid` it
+  // names WHICH credential called; the verified caller header carries it to
+  // named backends (lib/metamcp/verified-caller.ts).
+  oauthClientId?: string;
+  // The refresh-token family of that access token (`oauth_access_tokens
+  // .family_id`). Carried so the verified caller credential for a URL-identified
+  // client can tell two connections of it apart.
+  oauthTokenFamilyId?: string;
   authMethod?: "api_key" | "oauth"; // Track which auth method was used
 }
 
@@ -79,7 +91,8 @@ const apiKeysRepository = new ApiKeysRepository();
  * calls.
  *
  * The expiry check is replicated from that handler. The expired row is
- * deliberately NOT deleted here, unlike there, and the reason is NOT that
+ * deliberately NOT deleted here (the introspect and userinfo handlers stopped
+ * deleting it too), and the reason is NOT that
  * something else sweeps it — `oauthRepository.cleanupExpired()` deletes a
  * token row only when the refresh token is ALSO expired or null, so a row with
  * a dead 24h access token and a live 365d refresh token is never swept and
@@ -121,6 +134,8 @@ const apiKeysRepository = new ApiKeysRepository();
 async function validateOAuthToken(token: string): Promise<{
   valid: boolean;
   user_id?: string;
+  client_id?: string;
+  family_id?: string;
   scopes?: string[];
   error?: string;
 }> {
@@ -140,6 +155,12 @@ async function validateOAuthToken(token: string): Promise<{
       return {
         valid: true,
         user_id: tokenData.user_id,
+        // The client this token was issued to, from the same row. Stamped as
+        // `oauthClientId` by both OAuth branches below.
+        client_id: tokenData.client_id,
+        // The refresh-token family of this token, from the same row. Stamped
+        // as `oauthTokenFamilyId` by both OAuth branches below.
+        family_id: tokenData.family_id,
         // Fall back to the scope this server grants, not "admin". Nothing
         // reads `scopes` for an authorization decision today (the gate is
         // the better-auth session role), but a write-only field that says
@@ -153,48 +174,18 @@ async function validateOAuthToken(token: string): Promise<{
     // Token is not a recognized MCP token format
     return { valid: false, error: "Unsupported token format" };
   } catch (error) {
-    logger.error("Error validating OAuth token:", error);
+    logger.error("Error validating OAuth token:", describeDbError(error));
     return { valid: false, error: "OAuth validation failed" };
   }
 }
 
-/**
- * `users.disabled` enforcement for the DATA plane (migration 0027).
- *
- * The login hook, the tRPC context and the OAuth authorize handler all refuse
- * a disabled account, but every one of them sits on the HUMAN plane. This
- * middleware is the machine plane — bearer tokens and API keys — and it is the
- * plane the 2026-08-13 attacker actually used. Without this gate "disabled"
- * meant "cannot obtain NEW credentials", which is worth very little against
- * someone already holding one: OAuth access tokens live 24h, refresh tokens
- * 365d, and API keys never expire.
- *
- * Checked against the EFFECTIVE identity, which for an API key can be two
- * accounts: the key's owner and — for an admin key carrying an acts-as
- * binding — the user it impersonates. Either being disabled refuses the
- * request. A disabled owner must not keep acting through anyone, and an
- * enabled admin must not keep acting AS someone who was just locked out.
- *
- * Returns the first disabled account id so the caller can name it in the log.
- */
-async function findDisabledIdentity(
+/** The shared identity check bound to this plane's users repository. */
+function findDisabledIdentityOf(
   candidateUserIds: Array<string | null | undefined>,
 ): Promise<string | undefined> {
-  for (const userId of candidateUserIds) {
-    // Public API keys carry no owner (`user_id` is NULL by design — see
-    // checkApiKeyAccess) and unscoped keys carry no acts-as target. There is
-    // no account behind those, so there is nothing to lock out and skipping is
-    // not a fail-open hole. Calling isDisabled(undefined) instead would match
-    // no row, fail CLOSED to `true`, and take every public API key on the
-    // gateway offline the moment this shipped.
-    if (!userId) continue;
-    // Sequential on purpose: at most two ids, and the common answer is "not
-    // disabled" for the first one, so this is one indexed primary-key select
-    // on a path that has already spent a DB round-trip validating the
-    // credential itself.
-    if (await usersRepository.isDisabled(userId)) return userId;
-  }
-  return undefined;
+  return findDisabledIdentity(candidateUserIds, (userId) =>
+    usersRepository.isDisabled(userId),
+  );
 }
 
 /**
@@ -270,8 +261,12 @@ function extractAuthToken(
  * `reason: "no_credential"` so a query can exclude them in one predicate.
  * Dropping them at the source instead would also drop unauthenticated
  * endpoint scanning, which is exactly the recon phase such an attack begins
- * with. Volume management belongs in Phase 2 retention, not in deciding not
- * to see it.
+ * with. Their VOLUME is bounded instead: a refusal with no resolved actor
+ * (no credential, a credential that matched nothing, and the 429 written for
+ * those) goes through lib/audit/anonymous-denial-budget, which collapses
+ * repeats per (address, endpoint, reason) and caps the hour, and the next row
+ * written carries `suppressed_since_last` and `dropped_by_ceiling`. A refusal
+ * tied to a resolved key or user is always written.
  *
  * Fire-and-forget: `emit` never throws and is never awaited, and this
  * wrapper adds its own guard so that even a future change to the envelope
@@ -292,6 +287,27 @@ function emitMcpAuthDenial(
 ): void {
   try {
     const requestContext = auditRequestContext(req);
+
+    // A refusal with no resolved actor follows request volume and the table
+    // has no prune path, so its rows are bounded: collapsed per (address, endpoint, reason) and
+    // capped per hour, with the counts carried on the next row written. A
+    // refusal tied to a resolved key or user is always written. The decision
+    // comes first so a suppressed row costs no envelope and no pool slot.
+    // See lib/audit/anonymous-denial-budget.
+    let suppressedSinceLast: number | undefined;
+    let droppedByCeiling: number | undefined;
+    if (denial.actorType === undefined || denial.actorType === "anonymous") {
+      const budget = decideAnonymousDenialRow({
+        surface: "mcp_auth",
+        clientAddress: requestContext.actor_ip,
+        target: endpoint?.uuid ?? "(no-endpoint)",
+        reason: denial.reason,
+      });
+      if (!budget.report) return;
+      suppressedSinceLast = budget.suppressed;
+      droppedByCeiling = budget.droppedByCeiling;
+    }
+
     emit({
       actor_type: denial.actorType ?? "anonymous",
       actor_id: denial.actorId ?? null,
@@ -310,6 +326,15 @@ function emitMcpAuthDenial(
         auth_method: denial.authMethod ?? null,
         endpoint_name: endpoint?.name ?? null,
         credential: credentialFingerprint(denial.presentedToken),
+        // Present only on a row the budget governs: refusals swallowed by the
+        // per-key collapse, and rows dropped by the hourly ceiling, since the
+        // last row written.
+        ...(suppressedSinceLast === undefined
+          ? {}
+          : {
+              suppressed_since_last: suppressedSinceLast,
+              dropped_by_ceiling: droppedByCeiling,
+            }),
       },
     });
   } catch {
@@ -319,31 +344,61 @@ function emitMcpAuthDenial(
 }
 
 /**
- * Apply the access-group gate to an OAuth caller, answering 403 when it refuses.
+ * Who is asking the access-group gate, in the two shapes the gate serves.
+ *
+ * An OAuth caller is a signed-in user. An API-key caller is the key: the
+ * decision is made on the key's OWNER (`ownerUserId`, null for a public key),
+ * and the key's own uuid and scope only label the refusal and its audit row.
+ */
+type AccessGroupCaller =
+  | { kind: "oauth"; userId: string | undefined }
+  | {
+      kind: "api_key";
+      keyUuid: string | undefined;
+      ownerUserId: string | null | undefined;
+      scoped: boolean;
+    };
+
+/**
+ * Apply the access-group gate to a caller, answering 403 when it refuses.
  *
  * Returns `true` when the request was ANSWERED (i.e. the caller must stop), and
  * `false` when the caller may continue to `next()`. That shape rather than a
- * boolean "allowed" so the two OAuth branches below stay a flat sequence of
- * early returns like every other check in this middleware, instead of growing a
+ * boolean "allowed" so the branches below stay a flat sequence of early
+ * returns like every other check in this middleware, instead of growing a
  * nested conditional around their `next()`.
  *
- * Placed AFTER `checkOAuthAccess` at both call sites: an endpoint the caller
- * cannot reach on ownership grounds keeps its existing, more specific message,
- * and the group gate only ever narrows a request that would otherwise have been
- * served. On an endpoint with `restricted` false this costs one boolean read
- * and no round trip — see `lib/endpoint-access-control`.
+ * Placed AFTER `checkOAuthAccess` / `checkApiKeyAccess` at every call site: an
+ * endpoint the caller cannot reach on ownership or key-scope grounds keeps its
+ * existing, more specific message, and the group gate only ever narrows a
+ * request that would otherwise have been served. On an endpoint with
+ * `restricted` false this costs one boolean read and no round trip — see
+ * `lib/endpoint-access-control`.
+ *
+ * An API key is judged by its owner. A key with no owner (a public key) has no
+ * membership to consult and is refused on a restricted endpoint without a
+ * query: failing closed is the only safe direction on an endpoint an operator
+ * switched on. A key whose owner is an administrator passes, and so does one
+ * whose owner belongs to a group mapped to the endpoint, whichever way the key
+ * is scoped.
  *
  * The deny path writes an `endpoint.access.denied` audit row through the same
  * fire-and-forget emitter as every other refusal here, throttled per
- * (user, endpoint) with a suppressed-since-last count so a retrying connector
- * cannot flood a table that has no prune path. Emission never affects the
+ * (principal, endpoint) with a suppressed-since-last count so a retrying
+ * connector cannot flood a table that has no prune path. The principal is the
+ * user id for OAuth and `key:<uuid>` for a key. Emission never affects the
  * answer: `emit` swallows its own failures and the envelope build is guarded.
+ *
+ * The refusal sentence is the same for both caller kinds and names no
+ * endpoint, group or owner. A database failure while deciding is not caught
+ * here: it propagates to the middleware's catch, which answers 500 and serves
+ * nobody.
  */
 async function refuseByAccessGroup(
   req: express.Request,
   res: express.Response,
   endpoint: DatabaseEndpoint,
-  userId: string | undefined,
+  caller: AccessGroupCaller,
   presentedToken: string,
 ): Promise<boolean> {
   // The gate is off for this endpoint: no cache read, no query, nothing. This
@@ -351,25 +406,35 @@ async function refuseByAccessGroup(
   // seeded and nothing flagged.
   if (!endpoint.restricted) return false;
 
-  // A token carrying no user cannot belong to a group. `checkOAuthAccess`
-  // already refuses that case before this runs, so the `undefined` arm is
-  // defence in depth rather than a reachable branch — and it fails CLOSED,
-  // which is the only safe direction on an endpoint an operator switched on.
-  const allowed = userId
-    ? await isOAuthUserAllowedOnEndpoint(userId, endpoint)
+  // The user whose membership decides. For OAuth that is the token's user; for
+  // a key it is the owner. Neither being present cannot belong to a group:
+  // `checkOAuthAccess` already refuses a token with no user, so that arm is
+  // defence in depth, and an ownerless key is a reachable case that is refused
+  // here by design.
+  const deciderId =
+    caller.kind === "oauth" ? caller.userId : (caller.ownerUserId ?? undefined);
+  const allowed = deciderId
+    ? await isUserAllowedOnEndpoint(deciderId, endpoint)
     : false;
   if (allowed) return false;
 
+  const principal =
+    caller.kind === "oauth"
+      ? (caller.userId ?? "")
+      : `key:${caller.keyUuid ?? ""}`;
   const { emit: shouldEmit, suppressed } = recordAccessDenial(
-    userId ?? "",
+    principal,
     endpoint.uuid,
   );
   if (shouldEmit) {
     try {
       const requestContext = auditRequestContext(req);
       emit({
-        actor_type: "user",
-        actor_id: userId ?? null,
+        actor_type: caller.kind === "oauth" ? "user" : "api_key",
+        actor_id:
+          caller.kind === "oauth"
+            ? (caller.userId ?? null)
+            : (caller.keyUuid ?? null),
         actor_label: null,
         actor_ip: requestContext.actor_ip,
         actor_user_agent: requestContext.actor_user_agent,
@@ -381,9 +446,19 @@ async function refuseByAccessGroup(
         http_status: 403,
         detail: {
           reason: "access_group_denied",
-          auth_method: "oauth",
+          auth_method: caller.kind,
           endpoint_name: endpoint.name,
           credential: credentialFingerprint(presentedToken),
+          // Which owner a refused key belongs to, and whether it was scoped to
+          // this endpoint or gateway-wide, so a row answers "whose key, and how
+          // far did it reach" without a join. A user id and a scope word, never
+          // the key.
+          ...(caller.kind === "api_key"
+            ? {
+                owner_user_id: caller.ownerUserId ?? null,
+                key_scope: caller.scoped ? "endpoint" : "gateway",
+              }
+            : {}),
           // Attempts swallowed by the throttle since the last row was written,
           // so volume survives even though per-attempt timestamps do not.
           suppressed_since_last: suppressed,
@@ -395,20 +470,64 @@ async function refuseByAccessGroup(
     }
   }
 
-  logger.warn(
-    `[auth] oauth token rejected reason=access_group endpoint=${endpoint.uuid} user=${userId ?? "unattributed"}`,
-  );
+  if (caller.kind === "oauth") {
+    logger.warn(
+      `[auth] oauth token rejected reason=access_group endpoint=${endpoint.uuid} user=${caller.userId ?? "unattributed"}`,
+    );
+    res.status(403).json({
+      error: "access_denied",
+      // `error_description` rather than `message`, matching every other 403 on
+      // the OAuth branches of this middleware. The string is verbatim operator
+      // copy and is asserted byte-for-byte in endpoint-access-groups.test.ts —
+      // it is the only sentence a refused user ever sees.
+      error_description: ENDPOINT_ACCESS_DENIED_MESSAGE,
+      timestamp: new Date().toISOString(),
+    });
+    return true;
+  }
 
+  logger.warn(
+    `[auth] api key rejected reason=access_group endpoint=${endpoint.uuid} key=${caller.keyUuid ?? "unattributed"} owner=${caller.ownerUserId ?? "none"}`,
+  );
+  // The key branches' own body shape (`error` / `message`), carrying the same
+  // sentence an OAuth user is shown.
   res.status(403).json({
-    error: "access_denied",
-    // `error_description` rather than `message`, matching every other 403 on
-    // the OAuth branches of this middleware. The string is verbatim operator
-    // copy and is asserted byte-for-byte in endpoint-access-groups.test.ts —
-    // it is the only sentence a refused user ever sees.
-    error_description: ENDPOINT_ACCESS_DENIED_MESSAGE,
+    error: "Access denied",
+    message: ENDPOINT_ACCESS_DENIED_MESSAGE,
     timestamp: new Date().toISOString(),
   });
   return true;
+}
+
+/**
+ * The owner rule for an authenticated API key: call after `checkApiKeyAccess`
+ * has passed, in either key branch. See `refuseByAccessGroup`.
+ */
+function refuseKeyByAccessGroup(
+  req: express.Request,
+  res: express.Response,
+  endpoint: DatabaseEndpoint,
+  apiKeyResult: {
+    key_uuid?: string;
+    user_id?: string | null;
+    endpoint_uuid?: string | null;
+  },
+  presentedToken: string,
+): Promise<boolean> {
+  return refuseByAccessGroup(
+    req,
+    res,
+    endpoint,
+    {
+      kind: "api_key",
+      keyUuid: apiKeyResult.key_uuid,
+      ownerUserId: apiKeyResult.user_id,
+      scoped:
+        apiKeyResult.endpoint_uuid !== null &&
+        apiKeyResult.endpoint_uuid !== undefined,
+    },
+    presentedToken,
+  );
 }
 
 /**
@@ -532,7 +651,12 @@ export const authenticateApiKey = async (
     // this namespace" choice, so the escape hatch below deliberately does not
     // cover it: there is no namespace an operator could have opted into and
     // nothing downstream to serve. It fails closed unconditionally.
-    if (endpoint && unauthenticatedEndpointsAllowed()) {
+    //
+    // A `restricted` endpoint never takes the anonymous branch either, flag
+    // or no flag: restriction is an access-group rule, and a group rule has
+    // nobody to judge when there is no caller. It falls through to the same
+    // 401 refusal as any other unauthenticated endpoint.
+    if (endpoint && !endpoint.restricted && unauthenticatedEndpointsAllowed()) {
       warnUnauthenticatedEndpoint(
         endpoint,
         "served WITHOUT AUTHENTICATION because ALLOW_UNAUTHENTICATED_ENDPOINTS=true",
@@ -543,7 +667,9 @@ export const authenticateApiKey = async (
     if (endpoint) {
       warnUnauthenticatedEndpoint(
         endpoint,
-        "REFUSED: both enable_api_key_auth and enable_oauth are off. Turn one on, or set ALLOW_UNAUTHENTICATED_ENDPOINTS=true to publish it unauthenticated on purpose",
+        endpoint.restricted
+          ? "REFUSED: both enable_api_key_auth and enable_oauth are off on a restricted endpoint. A restricted endpoint is never served unauthenticated; turn one of them on"
+          : "REFUSED: both enable_api_key_auth and enable_oauth are off. Turn one on, or set ALLOW_UNAUTHENTICATED_ENDPOINTS=true to publish it unauthenticated on purpose",
       );
     }
     emitMcpAuthDenial(req, endpoint, {
@@ -585,7 +711,7 @@ export const authenticateApiKey = async (
         // that map out which endpoints its key could otherwise reach. Nothing
         // is stamped on the request and next() is never reached, so the
         // downstream m365 identity injection never sees this caller.
-        const disabledUserId = await findDisabledIdentity([
+        const disabledUserId = await findDisabledIdentityOf([
           apiKeyResult.user_id,
           actsAsUserId,
         ]);
@@ -630,6 +756,19 @@ export const authenticateApiKey = async (
             message: accessCheckResult.message,
             timestamp: new Date().toISOString(),
           });
+        }
+
+        // Access-group gate for the key's OWNER, after the scope check so a key
+        // aimed at the wrong endpoint keeps its specific message and consults
+        // no group query, and after the disabled-account check above so a
+        // locked-out owner gets that refusal. Both API-key branches carry it,
+        // for gateway-wide and endpoint-scoped keys alike: either branch alone
+        // would leave the other endpoint shape governed by OAuth sign-ins only.
+        // No-op unless this endpoint has `restricted` set.
+        if (
+          await refuseKeyByAccessGroup(req, res, endpoint, apiKeyResult, token)
+        ) {
+          return;
         }
 
         return next();
@@ -728,7 +867,7 @@ export const authenticateApiKey = async (
           // Introspection deliberately stays a pure token-row lookup, so the
           // account check has to happen here, at the call site that turns a
           // token into a caller.
-          const disabledUserId = await findDisabledIdentity([
+          const disabledUserId = await findDisabledIdentityOf([
             oauthResult.user_id,
           ]);
           if (disabledUserId) {
@@ -753,6 +892,8 @@ export const authenticateApiKey = async (
 
           // OAuth token valid - perform access control and pass
           authReq.oauthUserId = oauthResult.user_id;
+          authReq.oauthClientId = oauthResult.client_id;
+          authReq.oauthTokenFamilyId = oauthResult.family_id;
           authReq.authMethod = "oauth";
 
           const accessCheckResult = checkOAuthAccess(oauthResult, endpoint);
@@ -780,7 +921,7 @@ export const authenticateApiKey = async (
               req,
               res,
               endpoint,
-              oauthResult.user_id,
+              { kind: "oauth", userId: oauthResult.user_id },
               token,
             )
           ) {
@@ -813,7 +954,7 @@ export const authenticateApiKey = async (
         // that map out which endpoints its key could otherwise reach. Nothing
         // is stamped on the request and next() is never reached, so the
         // downstream m365 identity injection never sees this caller.
-        const disabledUserId = await findDisabledIdentity([
+        const disabledUserId = await findDisabledIdentityOf([
           apiKeyResult.user_id,
           actsAsUserId,
         ]);
@@ -858,6 +999,19 @@ export const authenticateApiKey = async (
             message: accessCheckResult.message,
             timestamp: new Date().toISOString(),
           });
+        }
+
+        // Access-group gate for the key's OWNER, after the scope check so a key
+        // aimed at the wrong endpoint keeps its specific message and consults
+        // no group query, and after the disabled-account check above so a
+        // locked-out owner gets that refusal. Both API-key branches carry it,
+        // for gateway-wide and endpoint-scoped keys alike: either branch alone
+        // would leave the other endpoint shape governed by OAuth sign-ins only.
+        // No-op unless this endpoint has `restricted` set.
+        if (
+          await refuseKeyByAccessGroup(req, res, endpoint, apiKeyResult, token)
+        ) {
+          return;
         }
 
         return next();
@@ -948,7 +1102,7 @@ export const authenticateApiKey = async (
         // `users.disabled` gate (migration 0027) — see findDisabledIdentity.
         // Same check as the OAuth branch of CONDITION 3; both call sites carry
         // it because either one alone leaves the other endpoint shape open.
-        const disabledUserId = await findDisabledIdentity([
+        const disabledUserId = await findDisabledIdentityOf([
           oauthResult.user_id,
         ]);
         if (disabledUserId) {
@@ -973,6 +1127,8 @@ export const authenticateApiKey = async (
 
         // OAuth token valid - perform access control and pass
         authReq.oauthUserId = oauthResult.user_id;
+        authReq.oauthClientId = oauthResult.client_id;
+        authReq.oauthTokenFamilyId = oauthResult.family_id;
         authReq.authMethod = "oauth";
 
         const accessCheckResult = checkOAuthAccess(oauthResult, endpoint);
@@ -1000,7 +1156,7 @@ export const authenticateApiKey = async (
             req,
             res,
             endpoint,
-            oauthResult.user_id,
+            { kind: "oauth", userId: oauthResult.user_id },
             token,
           )
         ) {
@@ -1058,7 +1214,7 @@ export const authenticateApiKey = async (
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    logger.error("Error in authentication middleware:", error);
+    logger.error("Error in authentication middleware:", describeDbError(error));
     return res.status(500).json({
       error: "Internal server error",
       message: "Failed to validate authentication",
@@ -1084,6 +1240,12 @@ export { resolveActsAsUserId };
  * - validation.endpoint_uuid NULL/undefined — legacy/unscoped (grandfathered):
  *   reaches every enable_api_key_auth endpoint as before, UNLESS the endpoint
  *   sets require_scoped_api_key, which opts it out of gateway-wide keys.
+ *
+ * This is the SCOPE check only. An endpoint with `restricted` set also applies
+ * the access-group rule to the key's owner, in the caller, after this passes
+ * (`refuseKeyByAccessGroup`): `restricted` does not imply
+ * `require_scoped_api_key`, and a gateway-wide key reaches a restricted
+ * endpoint exactly when its owner may.
  *
  * Exported for unit tests (api-key-access.test.ts); production callers are the
  * two authenticateApiKey branches above.
@@ -1155,16 +1317,12 @@ export function checkApiKeyAccess(
  * OAuth would be a category error. The flag's UI copy and the tRPC field
  * comment state this API-key-only limit explicitly.
  *
- * THE MIRROR IMAGE, since migration 0033: `endpoints.restricted` and the access
- * groups behind it are OAUTH-ONLY, and API keys are deliberately exempt from
- * THEM for the same category reason read the other way. A key is admin-minted
- * and already scoped per endpoint; the group model asks "which PERSON is this",
- * which a machine credential cannot answer meaningfully — its owner is an
- * administrative detail, not the identity it acts as. So the two mechanisms
- * cover the two credential classes and neither reaches across. That gate is
- * applied by `refuseByAccessGroup` above, AFTER this function has passed, so a
- * private endpoint owned by someone else still gets the specific message below
- * rather than the generic group refusal.
+ * THE ACCESS-GROUP GATE (migration 0033) is a separate step, not part of this
+ * function: `endpoints.restricted` and the groups behind it apply to OAuth
+ * sign-ins here and to API keys by their owner (see `checkApiKeyAccess` and
+ * `lib/endpoint-access-control`). It is applied by `refuseByAccessGroup` above,
+ * AFTER this function has passed, so a private endpoint owned by someone else
+ * still gets the specific message below rather than the generic group refusal.
  */
 function checkOAuthAccess(
   oauthResult: { user_id?: string; scopes?: string[] },

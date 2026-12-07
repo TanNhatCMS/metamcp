@@ -16,10 +16,30 @@ import {
   namespaceToolMappingsTable,
   toolsTable,
 } from "../schema";
+import type { DbExecutor } from "./db-executor";
+import {
+  lockMountableServers,
+  OwnershipRefusal,
+  refuseNamespaceBehindPublicEndpoint,
+} from "./ownership-invariant";
+import type { WriteCaller } from "./write-caller";
 
 export class NamespacesRepository {
-  async create(input: NamespaceCreateInput): Promise<DatabaseNamespace> {
-    return await db.transaction(async (tx) => {
+  // `executor` is the caller's transaction when it holds one (an admin-plane
+  // write records its audit row in the same transaction), and the inner
+  // transaction is then a savepoint of it. Omitted, the pool is used and
+  // nothing changes.
+  //
+  // `callerUserId`, when given, is who the write is made for (never a column).
+  // The servers the namespace is created over are locked and judged inside the
+  // transaction: each must exist and be usable by the caller, and none may be
+  // private when the namespace is public (ownership-invariant). A refusal is
+  // an OwnershipRefusal and nothing is written.
+  async create(
+    input: NamespaceCreateInput & { callerUserId?: string },
+    executor?: DbExecutor,
+  ): Promise<DatabaseNamespace> {
+    return await (executor ?? db).transaction(async (tx) => {
       // Create the namespace
       const [createdNamespace] = await tx
         .insert(namespacesTable)
@@ -36,6 +56,11 @@ export class NamespacesRepository {
 
       // If mcp server UUIDs are provided, create the mappings with default ACTIVE status
       if (input.mcpServerUuids && input.mcpServerUuids.length > 0) {
+        await lockMountableServers(tx, {
+          serverUuids: input.mcpServerUuids,
+          namespaceIsPublic: (input.user_id ?? null) === null,
+          callerUserId: input.callerUserId,
+        });
         const mappings = input.mcpServerUuids.map((serverUuid) => ({
           namespace_uuid: createdNamespace.uuid,
           mcp_server_uuid: serverUuid,
@@ -245,6 +270,24 @@ export class NamespacesRepository {
     };
   }
 
+  /**
+   * The servers a namespace mounts, by uuid and name only: what a caller that
+   * resolves a server by name inside one namespace needs, without the stored
+   * connection settings or credentials.
+   */
+  async findMountedServerRefs(
+    namespaceUuid: string,
+  ): Promise<Array<{ uuid: string; name: string }>> {
+    return await db
+      .select({ uuid: mcpServersTable.uuid, name: mcpServersTable.name })
+      .from(mcpServersTable)
+      .innerJoin(
+        namespaceServerMappingsTable,
+        eq(mcpServersTable.uuid, namespaceServerMappingsTable.mcp_server_uuid),
+      )
+      .where(eq(namespaceServerMappingsTable.namespace_uuid, namespaceUuid));
+  }
+
   async findToolsByNamespaceUuid(
     namespaceUuid: string,
   ): Promise<DatabaseNamespaceTool[]> {
@@ -343,15 +386,20 @@ export class NamespacesRepository {
    * entirely before or entirely after a flip, never with a policy that changed
    * underneath it.
    *
+   * `executor` is the caller's transaction when it holds one (an admin-plane
+   * write records its audit row in the same transaction), and the inner
+   * transaction is then a savepoint of it. Omitted, the pool is used.
+   *
    * @returns undefined when no namespace has this uuid
    */
   async setToolPolicy(
     uuid: string,
     toolPolicy: NamespaceToolPolicy,
+    executor?: DbExecutor,
   ): Promise<
     { previous: NamespaceToolPolicy; namespace: DatabaseNamespace } | undefined
   > {
-    return await db.transaction(async (tx) => {
+    return await (executor ?? db).transaction(async (tx) => {
       const [current] = await tx
         .select({ tool_policy: namespacesTable.tool_policy })
         .from(namespacesTable)
@@ -408,8 +456,105 @@ export class NamespacesRepository {
    * before or after the other, and the policy read from RETURNING is the one in
    * force for the whole write.
    */
-  async update(input: NamespaceUpdateInput): Promise<DatabaseNamespace> {
-    return await db.transaction(async (tx) => {
+  //
+  // `caller` is who the write is made for. An unmount by an admin-plane key
+  // removes the server's mount and keeps that server's tool rows in this
+  // namespace; a person's unmount deletes them as it always did. The rows
+  // hold each tool's status (INACTIVE withholds it), so keeping them means a
+  // remount finds every tool in the state it was left in. A remount leaves a
+  // retained row as it is (ON CONFLICT DO NOTHING below), so the kept rows
+  // are reused unchanged.
+  //
+  // `executor` is the caller's transaction when it holds one (an admin-plane
+  // write records its audit row in the same transaction), and the inner
+  // transaction is then a savepoint of it. Omitted, the pool is used and
+  // nothing changes.
+  async update(
+    input: NamespaceUpdateInput & { callerUserId?: string },
+    caller: WriteCaller,
+    executor?: DbExecutor,
+  ): Promise<DatabaseNamespace> {
+    return (await this.updateReportingPrevious(input, caller, executor))
+      .namespace;
+  }
+
+  /**
+   * Update a namespace and report what it was: the row and the uuids of its
+   * servers, read FOR UPDATE in the same transaction (a savepoint of the
+   * caller's when it holds one), so an audit row can carry the before-state of
+   * exactly the write it describes.
+   *
+   * THE OWNER RULES, judged on the row as locked (ownership-invariant):
+   *  - `callerUserId`, when given, must own the namespace as it is now, or the
+   *    namespace must be public;
+   *  - an owner change to a person is refused while a public endpoint serves
+   *    the namespace;
+   *  - a namespace that is public after the write mounts no private server:
+   *    judged on the request's server list when it carries one, and on the
+   *    current mounts when the owner changes without one. A list the request
+   *    carries is also judged for the caller's use of each server.
+   * A refusal is an OwnershipRefusal and nothing is written. A rename that
+   * carries no owner and no list is not judged.
+   */
+  async updateReportingPrevious(
+    input: NamespaceUpdateInput & { callerUserId?: string },
+    caller: WriteCaller,
+    executor?: DbExecutor,
+  ): Promise<{
+    namespace: DatabaseNamespace;
+    previous: DatabaseNamespace;
+    previousServerUuids: string[];
+  }> {
+    return await (executor ?? db).transaction(async (tx) => {
+      const [previous] = await tx
+        .select()
+        .from(namespacesTable)
+        .where(eq(namespacesTable.uuid, input.uuid))
+        .for("update");
+      if (!previous) {
+        throw new Error("Namespace not found");
+      }
+      if (
+        input.callerUserId !== undefined &&
+        previous.user_id &&
+        previous.user_id !== input.callerUserId
+      ) {
+        throw new OwnershipRefusal(
+          "namespace_not_permitted",
+          "Access denied: You can only update namespaces you own",
+        );
+      }
+      const previousServerUuids = (
+        await tx
+          .select({ uuid: namespaceServerMappingsTable.mcp_server_uuid })
+          .from(namespaceServerMappingsTable)
+          .where(eq(namespaceServerMappingsTable.namespace_uuid, input.uuid))
+      )
+        .map((row) => row.uuid)
+        .sort();
+
+      // An owner the request does not carry stays the locked row's own.
+      const nextOwner =
+        input.user_id !== undefined ? input.user_id : previous.user_id;
+      const ownerChanges = (nextOwner ?? null) !== (previous.user_id ?? null);
+      if (ownerChanges && nextOwner !== null) {
+        await refuseNamespaceBehindPublicEndpoint(tx, input.uuid);
+      }
+      if (input.mcpServerUuids) {
+        await lockMountableServers(tx, {
+          serverUuids: input.mcpServerUuids,
+          namespaceIsPublic: nextOwner === null,
+          callerUserId: input.callerUserId,
+        });
+      } else if (ownerChanges && nextOwner === null) {
+        // Mounts the request did not name: only the public rule applies to
+        // them, not the caller's use of each one.
+        await lockMountableServers(tx, {
+          serverUuids: previousServerUuids,
+          namespaceIsPublic: true,
+        });
+      }
+
       // Update the namespace
       const [updatedNamespace] = await tx
         .update(namespacesTable)
@@ -446,14 +591,17 @@ export class NamespacesRepository {
               )
             : undefined;
 
-        await tx
-          .delete(namespaceToolMappingsTable)
-          .where(
-            and(
-              eq(namespaceToolMappingsTable.namespace_uuid, input.uuid),
-              removedTools,
-            ),
-          );
+        // An admin-plane key's unmount keeps the tool rows (see `update`).
+        if (caller !== "admin_plane") {
+          await tx
+            .delete(namespaceToolMappingsTable)
+            .where(
+              and(
+                eq(namespaceToolMappingsTable.namespace_uuid, input.uuid),
+                removedTools,
+              ),
+            );
+        }
         await tx
           .delete(namespaceServerMappingsTable)
           .where(
@@ -520,7 +668,7 @@ export class NamespacesRepository {
         }
       }
 
-      return updatedNamespace;
+      return { namespace: updatedNamespace, previous, previousServerUuids };
     });
   }
 }

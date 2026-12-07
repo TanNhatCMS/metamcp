@@ -1,13 +1,34 @@
+import { isOAuthClientApproved } from "@repo/zod-types";
 import { randomBytes } from "crypto";
 import express from "express";
 
-import { auditRequestContext, emit } from "@/lib/audit/audit-emitter";
+import { decideAnonymousDenialRow } from "@/lib/audit/anonymous-denial-budget";
+import {
+  auditRequestContext,
+  clampAuditText,
+  emit,
+} from "@/lib/audit/audit-emitter";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import { auth } from "../../auth";
 import { oauthRepository, usersRepository } from "../../db/repositories";
+import { resolveCimdClient } from "./cimd";
+import {
+  CIMD_CLIENT_REFUSED_ERROR,
+  cimdClientIdHost,
+  isCimdEnabled,
+  isCimdRowBlocked,
+  looksLikeCimdClientId,
+} from "./cimd-config";
+import {
+  CLIENT_NOT_APPROVED_ERROR,
+  CLIENT_NOT_APPROVED_HTTP_STATUS,
+  sendClientNotApprovedPage,
+} from "./client-not-approved-page";
 import { sendLoopbackConsentSuccess } from "./consent-success-page";
 import {
+  CONSENT_MARKER_MARGIN_MS,
   CONSENT_REQUEST_TTL_MS,
   consentCsrfCookieName,
   readCookieValues,
@@ -15,6 +36,7 @@ import {
   signConsentRequest,
   verifyConsentRequest,
 } from "./consent-token";
+import { getOAuthDcrMode } from "./dcr-mode";
 import {
   generateSecureAuthCode,
   getBaseUrl,
@@ -24,11 +46,12 @@ import {
   isConsentDecisionRateLimited,
   isLoopbackRedirectUri,
   type OAuthParams,
+  oauthRouterOptions,
   rateLimitAuth,
   validateRedirectUri,
 } from "./utils";
 
-const authorizationRouter = express.Router();
+const authorizationRouter = express.Router(oauthRouterOptions);
 
 /**
  * Frontend path of the consent screen.
@@ -41,8 +64,31 @@ const authorizationRouter = express.Router();
  */
 const CONSENT_PAGE_PATH = "/consent";
 
-/** Authorization codes live 10 minutes, matching the consent request TTL. */
-const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
+/** Authorization code lifetime for a non-loopback redirect_uri. */
+export const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Authorization code lifetime for a loopback redirect_uri (RFC 8252 section
+ * 7.3). On a loopback flow the gateway shows the code on its own page so a
+ * person can copy it into a client on another machine (the headless
+ * `claude mcp login --no-browser` path), which also makes the code something a
+ * person can be talked into sending to someone else. A shorter life narrows
+ * how long such a code stays redeemable; five minutes still leaves time to
+ * copy and paste. A non-loopback redirect delivers the code by browser
+ * redirect and keeps the standard ten minutes.
+ */
+export const LOOPBACK_AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * The lifetime of a code minted for `redirectUri`, counted from approval.
+ * Separate from CONSENT_REQUEST_TTL_MS (./consent-token), which bounds how
+ * long the consent request itself may wait for a decision.
+ */
+export function authorizationCodeTtlMs(redirectUri: string): number {
+  return isLoopbackRedirectUri(redirectUri)
+    ? LOOPBACK_AUTH_CODE_TTL_MS
+    : AUTH_CODE_TTL_MS;
+}
 
 /**
  * Longest client_name echoed to the consent screen. `client_name` is
@@ -62,6 +108,18 @@ const MAX_DISPLAYED_CLIENT_NAME = 100;
 async function resolveSessionUserId(
   req: express.Request,
 ): Promise<string | null> {
+  return (await resolveSession(req))?.userId ?? null;
+}
+
+/**
+ * The better-auth session behind a request: its user id and session id, or
+ * null. The consent decision needs the session id as well, to re-check that
+ * this exact session still exists once it holds the user's OAuth credential
+ * lock (see the decision handler).
+ */
+async function resolveSession(
+  req: express.Request,
+): Promise<{ userId: string; sessionId: string | null } | null> {
   if (!req.headers.cookie) return null;
 
   try {
@@ -77,11 +135,18 @@ async function resolveSessionUserId(
 
     const sessionData = (await sessionResponse.json()) as {
       user?: { id: string };
+      session?: { id?: unknown };
     };
 
-    return sessionData?.user?.id ?? null;
+    const userId = sessionData?.user?.id;
+    if (!userId) return null;
+    const sessionId = sessionData?.session?.id;
+    return {
+      userId,
+      sessionId: typeof sessionId === "string" ? sessionId : null,
+    };
   } catch (error) {
-    logger.info("OAuth session verification failed:", error);
+    logger.info("OAuth session verification failed:", describeDbError(error));
     return null;
   }
 }
@@ -162,6 +227,72 @@ function emitConsentDecision(
     detail: {
       redirect_uri: params.redirectUri,
       ...(params.reason ? { reason: params.reason } : {}),
+    },
+  });
+}
+
+/**
+ * Record an authorization attempt refused because the client is not approved.
+ *
+ * Bounded fields only: the client id is the target, the registered callback
+ * and the status are clamped, and nothing from the signed request, the
+ * consent cookie, a code or a verifier is recorded (none exists on this path).
+ * The actor is the signed-in user when there is one, so an administrator can
+ * see who was trying to connect with a pending client; otherwise anonymous.
+ */
+function emitClientNotApproved(
+  req: express.Request,
+  params: {
+    userId: string | null;
+    clientId: string;
+    status: unknown;
+    redirectUri: string;
+  },
+): void {
+  const audit = auditRequestContext(req);
+
+  // A refusal with no signed-in user is anonymous, so it is bounded: collapsed
+  // per (address, route, reason) and capped per hour, with the counts carried
+  // on the next row written. One tied to a signed-in user is always written.
+  // Only the row is skipped; the page the caller receives is unchanged. See
+  // lib/audit/anonymous-denial-budget.
+  let budgetCounts: { suppressed: number; droppedByCeiling: number } | null =
+    null;
+  if (!params.userId) {
+    const budget = decideAnonymousDenialRow({
+      surface: "oauth_authorize",
+      clientAddress: audit.actor_ip,
+      target: "/oauth/authorize",
+      reason: "client_not_approved",
+    });
+    if (!budget.report) return;
+    budgetCounts = {
+      suppressed: budget.suppressed,
+      droppedByCeiling: budget.droppedByCeiling,
+    };
+  }
+
+  emit({
+    actor_type: params.userId ? "user" : "anonymous",
+    actor_id: params.userId,
+    actor_label: null,
+    actor_ip: audit.actor_ip,
+    actor_user_agent: audit.actor_user_agent,
+    action: "oauth.authorize.client_not_approved",
+    target_type: "oauth_client",
+    target_id: clampAuditText(params.clientId, 128),
+    outcome: "denied",
+    request_id: audit.request_id,
+    http_status: CLIENT_NOT_APPROVED_HTTP_STATUS,
+    detail: {
+      approval_status: clampAuditText(params.status, 32),
+      redirect_uri: clampAuditText(params.redirectUri, 512),
+      ...(budgetCounts
+        ? {
+            suppressed_since_last: budgetCounts.suppressed,
+            dropped_by_ceiling: budgetCounts.droppedByCeiling,
+          }
+        : {}),
     },
   });
 }
@@ -268,11 +399,59 @@ authorizationRouter.get("/oauth/authorize", rateLimitAuth, async (req, res) => {
     }
 
     // Validate client_id against registered clients
-    const clientData = await oauthRepository.getClient(client_id as string);
+    let clientData = await oauthRepository.getClient(client_id as string);
     const finalClientId = client_id as string; // Track which client_id to use
 
+    // Client ID Metadata Documents (migration 0046). Dormant unless an
+    // operator set OAUTH_CIMD_ALLOWED_CLIENTS: with the list empty and no
+    // `cimd` row stored, neither branch below runs and everything after this
+    // block is byte-identical to before.
+    //
+    // The row is read first and handed to the resolver, so the resolver never
+    // reads the table and a row that is NOT a `cimd` row (an admin client, a
+    // dynamic registration, a psql-seeded row that happens to have a URL-shaped
+    // id) never enters it and is never touched.
+    //
+    // Every refusal below answers with ONE fixed body whatever the reason: a
+    // distinct text per reason would tell an anonymous caller which URLs are
+    // allowlisted and which addresses this host can reach. The reason goes to
+    // the audit row and the log.
+    if (
+      isCimdEnabled() &&
+      looksLikeCimdClientId(client_id) &&
+      (!clientData || clientData.registration_source === "cimd")
+    ) {
+      const resolved = await resolveCimdClient(client_id, {
+        existing: clientData,
+        redirectUri: redirect_uri as string,
+        req,
+      });
+      if (!resolved.ok) {
+        return res.status(400).json(CIMD_CLIENT_REFUSED_ERROR);
+      }
+      clientData = resolved.client;
+    } else if (isCimdRowBlocked(clientData)) {
+      // A `cimd` row left behind after its allowlist entry was removed, or the
+      // list cleared: refused here, at consent info, at the decision and at the
+      // token endpoint, so clearing the list stops new authorizations and
+      // refreshes without deleting anything.
+      logger.warn(
+        `[oauth] authorize refused reason=cimd_not_admitted client=${JSON.stringify(finalClientId.slice(0, 200))}`,
+      );
+      return res.status(400).json(CIMD_CLIENT_REFUSED_ERROR);
+    }
+
     if (!clientData) {
-      // Client not found - direct them to use dynamic client registration
+      // Client not found. Point at self-registration only while it is
+      // accepted (OAUTH_DCR_MODE pending or open), and say what it accepts:
+      // local callbacks, approved by an administrator before first use.
+      if (getOAuthDcrMode() === "off") {
+        return res.status(400).json({
+          error: "invalid_client",
+          error_description:
+            "Client not registered. Ask an administrator for a client.",
+        });
+      }
       const baseUrl = getBaseUrl(req);
       return res.status(400).json({
         error: "invalid_client",
@@ -280,7 +459,7 @@ authorizationRouter.get("/oauth/authorize", rateLimitAuth, async (req, res) => {
           "Client not registered. Please register your client first.",
         registration_endpoint: `${baseUrl}/oauth/register`,
         documentation:
-          "Use the registration endpoint to dynamically register your OAuth client before authorization.",
+          "Applications on the local machine can register with a loopback callback (http://localhost, http://127.0.0.1 or http://[::1]) at the registration endpoint; an administrator must approve the new client before it can be authorized. Hosted applications use a client an administrator creates.",
       });
     } else {
       // Validate redirect_uri against registered redirect_uris for existing clients
@@ -290,6 +469,39 @@ authorizationRouter.get("/oauth/authorize", rateLimitAuth, async (req, res) => {
           error_description: "redirect_uri is not registered for this client",
         });
       }
+    }
+
+    // Client approval (migration 0042). Only after the client and the exact
+    // registered callback are validated above, and before ANY consent state
+    // exists: no signed areq, no consent cookie, no redirect to consent or to
+    // the client's callback. A self-registered client waits here until an
+    // administrator approves it; reloading this same request afterwards
+    // reaches consent with the state, callback and PKCE challenge unchanged.
+    //
+    // Checked before the sign-in redirect, so the person sees why the
+    // connection cannot proceed without first signing in for nothing. The
+    // session is still resolved (when there is a cookie) only to attribute
+    // the audit row.
+    if (!isOAuthClientApproved(clientData)) {
+      const attemptingUserId = await resolveSessionUserId(req);
+      logger.warn(
+        `[oauth] authorize refused reason=client_not_approved status=${String(clientData.approval_status).slice(0, 32)} client=${finalClientId}`,
+      );
+      emitClientNotApproved(req, {
+        userId: attemptingUserId,
+        clientId: finalClientId,
+        status: clientData.approval_status,
+        redirectUri: redirect_uri as string,
+      });
+      return sendClientNotApprovedPage(res, {
+        status: String(clientData.approval_status),
+        clientName: (clientData.client_name || finalClientId).slice(
+          0,
+          MAX_DISPLAYED_CLIENT_NAME,
+        ),
+        clientId: finalClientId,
+        redirectUri: redirect_uri as string,
+      });
     }
 
     // Store OAuth parameters for later use (using the correct client_id)
@@ -307,8 +519,11 @@ authorizationRouter.get("/oauth/authorize", rateLimitAuth, async (req, res) => {
         : undefined,
     };
 
+    // The three values are caller text (registration stores a redirect_uri
+    // verbatim), so each is JSON-quoted and bounded: a control character or a
+    // newline in one cannot start a second log line.
     logger.info(
-      `Using client_id: ${finalClientId} (original: ${client_id}) for redirect_uri: ${redirect_uri}`,
+      `Using client_id: ${JSON.stringify(String(finalClientId).slice(0, 200))} (original: ${JSON.stringify(String(client_id).slice(0, 200))}) for redirect_uri: ${JSON.stringify(String(redirect_uri).slice(0, 500))}`,
     );
 
     const baseUrl = getBaseUrl(req);
@@ -395,7 +610,7 @@ authorizationRouter.get("/oauth/authorize", rateLimitAuth, async (req, res) => {
     consentUrl.searchParams.set("areq", areq);
     res.redirect(consentUrl.toString());
   } catch (error) {
-    logger.error("Error in OAuth authorize endpoint:", error);
+    logger.error("Error in OAuth authorize endpoint:", describeDbError(error));
     res.status(500).json({
       error: "server_error",
       error_description: "Internal server error",
@@ -483,6 +698,27 @@ authorizationRouter.get("/oauth/consent/info", async (req, res) => {
       });
     }
 
+    // Client approval (migration 0042), from the LIVE client row. The
+    // authorize GET never signs a request for a client that is not approved,
+    // but a request signed before a status change is still within its TTL;
+    // it must not display a usable consent screen.
+    if (!isOAuthClientApproved(clientData)) {
+      logger.warn(
+        `[oauth] consent info withheld reason=client_not_approved client=${consentRequest.client_id} user=${userId}`,
+      );
+      return res.status(403).json(CLIENT_NOT_APPROVED_ERROR);
+    }
+
+    // A client metadata document row whose allowlist entry is gone behaves as
+    // a client that is no longer approved: the signed request predates the
+    // change, and the screen must not offer a usable consent.
+    if (isCimdRowBlocked(clientData)) {
+      logger.warn(
+        `[oauth] consent info withheld reason=cimd_not_admitted client=${JSON.stringify(consentRequest.client_id.slice(0, 200))} user=${userId}`,
+      );
+      return res.status(403).json(CLIENT_NOT_APPROVED_ERROR);
+    }
+
     res.json({
       client_id: consentRequest.client_id,
       client_name: (clientData.client_name || consentRequest.client_id).slice(
@@ -496,9 +732,21 @@ authorizationRouter.get("/oauth/consent/info", async (req, res) => {
       // only judge it if they see all of it.
       redirect_uri: consentRequest.redirect_uri,
       scope: consentRequest.scope,
+      // Only for a client metadata document row: the host the details were
+      // published from. It is the one thing the screen can say about such a
+      // client that it cannot say about a self-registered one, and it is
+      // all it says: the existing "approve only if you started this
+      // connection" warning, the unverified-name note and the full callback
+      // all stay. Other clients return exactly the keys above.
+      ...(clientData.registration_source === "cimd"
+        ? { client_id_host: cimdClientIdHost(clientData.client_id) }
+        : {}),
     });
   } catch (error) {
-    logger.error("Error in OAuth consent info endpoint:", error);
+    logger.error(
+      "Error in OAuth consent info endpoint:",
+      describeDbError(error),
+    );
     res.status(500).json({
       error: "server_error",
       error_description: "Internal server error",
@@ -550,7 +798,8 @@ authorizationRouter.post("/oauth/authorize/decision", async (req, res) => {
       });
     }
 
-    const userId = await resolveSessionUserId(req);
+    const session = await resolveSession(req);
+    const userId = session?.userId ?? null;
 
     if (!userId || !safeEquals(userId, consentRequest.user_id)) {
       return res.status(403).json({
@@ -614,6 +863,48 @@ authorizationRouter.post("/oauth/authorize/decision", async (req, res) => {
       });
     }
 
+    // Client approval (migration 0042), from the LIVE client row, before
+    // anything is minted and before either redirect below: a refusal here
+    // never sends the browser to the client's callback. A signed request
+    // from before a status change is otherwise still valid for its TTL.
+    // Approval only ever moves pending to approved or rejected, so a row
+    // read as approved here cannot become unapproved before the code insert
+    // below; a client deleted meanwhile takes its codes with it (cascade).
+    if (!isOAuthClientApproved(clientData)) {
+      logger.warn(
+        `[oauth] consent rejected reason=client_not_approved client=${consentRequest.client_id} user=${userId}`,
+      );
+      emitConsentDecision(req, {
+        granted: false,
+        userId,
+        clientId: consentRequest.client_id,
+        redirectUri: consentRequest.redirect_uri,
+        httpStatus: 403,
+        reason: "client_not_approved",
+      });
+      clearConsentCookie(req, res, consentRequest.cid);
+      return res.status(403).json(CLIENT_NOT_APPROVED_ERROR);
+    }
+
+    // The allowlist gate for a client metadata document row, the analogue of
+    // the approval gate above: a request signed before the entry was removed
+    // mints no code for a client that is no longer listed.
+    if (isCimdRowBlocked(clientData)) {
+      logger.warn(
+        `[oauth] consent rejected reason=cimd_not_admitted client=${JSON.stringify(consentRequest.client_id.slice(0, 200))} user=${userId}`,
+      );
+      emitConsentDecision(req, {
+        granted: false,
+        userId,
+        clientId: consentRequest.client_id,
+        redirectUri: consentRequest.redirect_uri,
+        httpStatus: 403,
+        reason: "cimd_not_admitted",
+      });
+      clearConsentCookie(req, res, consentRequest.cid);
+      return res.status(403).json(CLIENT_NOT_APPROVED_ERROR);
+    }
+
     // `users.disabled` enforcement (migration 0027), and the one that actually
     // has to hold: this is the only place a code is minted. The four checks
     // above all pass for someone disabled after the consent screen was issued —
@@ -645,8 +936,6 @@ authorizationRouter.post("/oauth/authorize/decision", async (req, res) => {
       });
     }
 
-    clearConsentCookie(req, res, consentRequest.cid);
-
     const redirectUrl = new URL(consentRequest.redirect_uri);
     // RFC 9207: every authorization response (the code below and the
     // access_denied redirect) carries `iss`, the issuer identifier, so a client
@@ -666,6 +955,7 @@ authorizationRouter.post("/oauth/authorize/decision", async (req, res) => {
     // a missing field, a truncated body, a decision this server does not
     // recognise — is refused.
     if (body.decision !== "approve") {
+      clearConsentCookie(req, res, consentRequest.cid);
       redirectUrl.searchParams.set("error", "access_denied");
       logger.info(
         `[oauth] consent denied client=${consentRequest.client_id} user=${userId}`,
@@ -683,15 +973,81 @@ authorizationRouter.post("/oauth/authorize/decision", async (req, res) => {
 
     const code = generateSecureAuthCode();
 
-    await oauthRepository.setAuthCode(code, {
-      client_id: consentRequest.client_id,
-      redirect_uri: consentRequest.redirect_uri,
-      scope: GRANTED_OAUTH_SCOPE,
-      user_id: userId,
-      code_challenge: consentRequest.code_challenge || null,
-      code_challenge_method: consentRequest.code_challenge_method || null,
-      expires_at: Date.now() + AUTH_CODE_TTL_MS,
+    // The session and the account were checked above, before the user's OAuth
+    // credential lock. users.revokeAccess deletes sessions and codes under
+    // that lock, so an approval that raced it could insert a code after the
+    // revoke committed and the code would mint tokens later. Under the lock,
+    // this exact session must still exist and the account must still be
+    // enabled before the code is inserted; whichever of the two commits first
+    // wins cleanly. Fresh sign-in after a revoke creates a new session and
+    // approves normally.
+    const sessionId = session?.sessionId ?? null;
+    const refusal = await oauthRepository.withUserLock(userId, async (tx) => {
+      // The signed request can expire while queued just as the session can.
+      // Approval must still be within its lifetime when a code is minted.
+      if (Date.now() >= consentRequest.exp) {
+        return "request_expired";
+      }
+      if (
+        !sessionId ||
+        !(await usersRepository.hasLiveSession(sessionId, userId, tx)) ||
+        (await usersRepository.isDisabled(userId, tx))
+      ) {
+        return "session_revoked";
+      }
+      // One signed request, one code. Consumed under the same lock and in the
+      // same transaction as the code insert below, so a failed insert rolls the
+      // marker back and a concurrent or later submission of this request finds
+      // it taken, even after the first code has been redeemed.
+      if (
+        !(await oauthRepository.consumeConsentRequest(
+          consentRequest.cid,
+          userId,
+          consentRequest.exp + CONSENT_MARKER_MARGIN_MS,
+          tx,
+        ))
+      ) {
+        return "request_already_used";
+      }
+      await oauthRepository.setAuthCode(
+        code,
+        {
+          client_id: consentRequest.client_id,
+          redirect_uri: consentRequest.redirect_uri,
+          scope: GRANTED_OAUTH_SCOPE,
+          user_id: userId,
+          code_challenge: consentRequest.code_challenge || null,
+          code_challenge_method: consentRequest.code_challenge_method || null,
+          expires_at:
+            Date.now() + authorizationCodeTtlMs(consentRequest.redirect_uri),
+        },
+        tx,
+      );
+      return null;
     });
+
+    // If an approval rolls back, the browser needs this cookie to retry the
+    // same signed request. Clear it only after the transaction returns.
+    clearConsentCookie(req, res, consentRequest.cid);
+
+    if (refusal) {
+      logger.warn(
+        `[oauth] consent rejected reason=${refusal} client=${consentRequest.client_id} user=${userId}`,
+      );
+      emitConsentDecision(req, {
+        granted: false,
+        userId,
+        clientId: consentRequest.client_id,
+        redirectUri: consentRequest.redirect_uri,
+        httpStatus: 403,
+        reason: refusal,
+      });
+      return res.status(403).json({
+        error: "access_denied",
+        error_description:
+          "Consent could not be verified. Please start the connection again from your application.",
+      });
+    }
 
     redirectUrl.searchParams.set("code", code);
 
@@ -721,12 +1077,21 @@ authorizationRouter.post("/oauth/authorize/decision", async (req, res) => {
     });
 
     if (loopback) {
-      return sendLoopbackConsentSuccess(res, redirectUrl);
+      return sendLoopbackConsentSuccess(res, redirectUrl, {
+        clientName: (clientData.client_name || consentRequest.client_id).slice(
+          0,
+          MAX_DISPLAYED_CLIENT_NAME,
+        ),
+        codeTtlMs: authorizationCodeTtlMs(consentRequest.redirect_uri),
+      });
     }
 
     res.redirect(redirectUrl.toString());
   } catch (error) {
-    logger.error("Error in OAuth consent decision endpoint:", error);
+    logger.error(
+      "Error in OAuth consent decision endpoint:",
+      describeDbError(error),
+    );
     res.status(500).json({
       error: "server_error",
       error_description: "Internal server error",
@@ -823,7 +1188,7 @@ authorizationRouter.get("/oauth/callback", async (req, res) => {
       });
     }
   } catch (error) {
-    logger.error("Error in OAuth callback:", error);
+    logger.error("Error in OAuth callback:", describeDbError(error));
     res.status(500).send("OAuth callback error");
   }
 });

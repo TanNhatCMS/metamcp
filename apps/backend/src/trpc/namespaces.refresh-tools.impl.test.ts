@@ -23,7 +23,12 @@
  * change the message afterwards.
  */
 
+import { format } from "node:util";
+
+import { DrizzleQueryError } from "drizzle-orm/errors";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import logger from "@/utils/logger";
 
 vi.mock("@/utils/logger", () => ({
   default: {
@@ -37,11 +42,11 @@ vi.mock("@/utils/logger", () => ({
 // The `../db/repositories` barrel reaches db/index, which needs a live
 // DATABASE_URL — stub it so the unit test needs no postgres.
 vi.mock("../db/repositories", () => ({
-  mcpServersRepository: { findByName: vi.fn() },
+  mcpServersRepository: { findByUuid: vi.fn() },
   namespaceMappingsRepository: {
     bulkUpsertNamespaceToolMappings: vi.fn(),
   },
-  namespacesRepository: { findByUuid: vi.fn() },
+  namespacesRepository: { findByUuid: vi.fn(), findMountedServerRefs: vi.fn() },
   toolsRepository: { bulkUpsert: vi.fn() },
 }));
 
@@ -70,11 +75,14 @@ vi.mock("../lib/metamcp/metamcp-server-pool", () => ({
 }));
 
 import {
-  mcpServersRepository,
   namespaceMappingsRepository,
   namespacesRepository,
   toolsRepository,
 } from "../db/repositories";
+import {
+  ADMIN_AUDIT_WRITE_FAILED_MESSAGE,
+  AdminAuditWriteError,
+} from "../lib/audit/admin-write";
 import { mapOverrideNameToOriginal } from "../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
 import { namespacesImplementations } from "./namespaces.impl";
@@ -106,10 +114,9 @@ const refresh = (userId: string, isAdmin: boolean) =>
 describe("namespaces.refreshTools implementation — access gate", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(mcpServersRepository.findByName).mockResolvedValue({
-      uuid: "server-1",
-      name: "autotask",
-    } as never);
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+    ] as never);
     vi.mocked(mapOverrideNameToOriginal).mockImplementation(
       async (name: string) => name,
     );
@@ -227,10 +234,9 @@ describe("namespaces.refreshTools implementation — access gate", () => {
 describe("namespaces.refreshTools implementation: tool policy", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(mcpServersRepository.findByName).mockResolvedValue({
-      uuid: "server-1",
-      name: "autotask",
-    } as never);
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+    ] as never);
     vi.mocked(mapOverrideNameToOriginal).mockImplementation(
       async (name: string) => name,
     );
@@ -290,6 +296,210 @@ describe("namespaces.refreshTools implementation: tool policy", () => {
     const result = await refresh("admin-1", true);
 
     expect(result.success).toBe(false);
-    expect(result.message).toContain("not found");
+    expect(result.message).toBe("Failed to refresh namespace tools");
+  });
+});
+
+describe("namespaces.refreshTools admin-plane audit failure", () => {
+  it("passes the fixed audit-failure sentence through, so the operator knows the refresh was rolled back", async () => {
+    vi.clearAllMocks();
+    vi.mocked(namespacesRepository.findByUuid).mockResolvedValue(
+      fakeNamespace({ user_id: "admin-1" }),
+    );
+    vi.mocked(mapOverrideNameToOriginal).mockImplementation(
+      async (name) => name,
+    );
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+    ] as never);
+    vi.mocked(toolsRepository.bulkUpsert).mockRejectedValueOnce(
+      new AdminAuditWriteError(),
+    );
+
+    const result = await refresh("admin-1", true);
+
+    expect(result).toEqual({
+      success: false,
+      message: ADMIN_AUDIT_WRITE_FAILED_MESSAGE,
+    });
+  });
+});
+
+describe("namespaces.refreshTools member error responses", () => {
+  it.each(["namespace read", "tool write"])(
+    "keeps a failed %s out of the response and log",
+    async (phase) => {
+      vi.clearAllMocks();
+      const secret = "fake-tool-secret-cccc3333";
+      const query = 'insert into "tools" ("description") values ($1)';
+      const failure = new DrizzleQueryError(
+        query,
+        [secret],
+        Object.assign(new Error(`rejected ${secret}`), {
+          code: "22001",
+          detail: `Failing row contains (${secret})`,
+        }),
+      );
+      vi.mocked(namespacesRepository.findByUuid).mockResolvedValue(
+        fakeNamespace({ user_id: "member-1" }),
+      );
+      if (phase === "namespace read") {
+        vi.mocked(namespacesRepository.findByUuid).mockRejectedValueOnce(
+          failure,
+        );
+      } else {
+        vi.mocked(mapOverrideNameToOriginal).mockImplementation(
+          async (name) => name,
+        );
+        vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue(
+          [{ uuid: "server-1", name: "autotask" }] as never,
+        );
+        vi.mocked(toolsRepository.bulkUpsert).mockRejectedValueOnce(failure);
+      }
+
+      const result = await refresh("member-1", false);
+
+      expect(result).toEqual({
+        success: false,
+        message: "Failed to refresh namespace tools",
+      });
+      const logged = vi
+        .mocked(logger.error)
+        .mock.calls.map((args) => format(...args))
+        .join("\n");
+      for (const text of [JSON.stringify(result), logged]) {
+        expect(text).not.toContain(secret);
+        expect(text).not.toContain(query);
+        expect(text).not.toContain("Failing row contains");
+      }
+      expect(logged).toContain("DrizzleQueryError");
+      expect(logged).toContain("22001");
+    },
+  );
+});
+
+/**
+ * The refresh names each tool's server by name ("Server__tool"). It used to
+ * look the name up among every server the gateway holds, so a tool list could
+ * write catalog rows for a server the namespace does not mount (another
+ * owner's, or one that is simply elsewhere). The name is now resolved among
+ * the namespace's own mounts, and a name two of them share resolves to none.
+ */
+describe("namespaces.refreshTools resolves servers among the namespace's mounts only", () => {
+  const tool = (name: string) => ({
+    name,
+    description: "d",
+    inputSchema: { type: "object" as const },
+  });
+  const run = (tools: ReturnType<typeof tool>[]) =>
+    namespacesImplementations.refreshTools(
+      { namespaceUuid: NAMESPACE_UUID, tools },
+      "admin-1",
+      true,
+    );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(namespacesRepository.findByUuid).mockResolvedValue(
+      fakeNamespace({ user_id: null }),
+    );
+    vi.mocked(mapOverrideNameToOriginal).mockImplementation(
+      async (name: string) => name,
+    );
+    vi.mocked(toolsRepository.bulkUpsert).mockResolvedValue([
+      { uuid: "tool-1" },
+    ] as never);
+    vi.mocked(
+      namespaceMappingsRepository.bulkUpsertNamespaceToolMappings,
+    ).mockResolvedValue({
+      mappings: [{ tool_uuid: "tool-1" }],
+      toolPolicy: "allow_all",
+    } as never);
+    vi.mocked(metaMcpServerPool.invalidateIdleServer).mockResolvedValue(
+      undefined,
+    );
+    vi.mocked(metaMcpServerPool.invalidateOpenApiSessions).mockResolvedValue(
+      undefined,
+    );
+  });
+
+  it("asks for the mounts of this namespace, and writes tools for a mounted server", async () => {
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+    ] as never);
+
+    const result = await run([tool("autotask__create_ticket")]);
+
+    expect(result.success).toBe(true);
+    expect(namespacesRepository.findMountedServerRefs).toHaveBeenCalledWith(
+      NAMESPACE_UUID,
+    );
+    expect(toolsRepository.bulkUpsert).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(toolsRepository.bulkUpsert).mock.calls[0][0],
+    ).toMatchObject({ mcpServerUuid: "server-1" });
+  });
+
+  it("writes nothing for a tool whose server this namespace does not mount", async () => {
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+    ] as never);
+
+    const result = await run([tool("billing__create_invoice")]);
+
+    expect(result).toEqual({
+      success: false,
+      message: "No servers found for the provided tools",
+    });
+    expect(toolsRepository.bulkUpsert).not.toHaveBeenCalled();
+    expect(
+      namespaceMappingsRepository.bulkUpsertNamespaceToolMappings,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("writes the mounted server's tools and skips the unmounted one in the same list", async () => {
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+    ] as never);
+
+    const result = await run([
+      tool("autotask__create_ticket"),
+      tool("billing__create_invoice"),
+    ]);
+
+    expect(result.success).toBe(true);
+    expect(toolsRepository.bulkUpsert).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(toolsRepository.bulkUpsert).mock.calls[0][0],
+    ).toMatchObject({ mcpServerUuid: "server-1" });
+  });
+
+  it("resolves a name two mounted servers share to none", async () => {
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "autotask" },
+      { uuid: "server-2", name: "autotask" },
+    ] as never);
+
+    const result = await run([tool("autotask__create_ticket")]);
+
+    expect(result.success).toBe(false);
+    expect(toolsRepository.bulkUpsert).not.toHaveBeenCalled();
+  });
+
+  it("resolves a nested server name to the mounted parent, and never to an unmounted one", async () => {
+    vi.mocked(namespacesRepository.findMountedServerRefs).mockResolvedValue([
+      { uuid: "server-1", name: "parent" },
+    ] as never);
+
+    const nested = await run([tool("parent__child__do_it")]);
+    expect(nested.success).toBe(true);
+    expect(
+      vi.mocked(toolsRepository.bulkUpsert).mock.calls[0][0],
+    ).toMatchObject({ mcpServerUuid: "server-1" });
+
+    vi.mocked(toolsRepository.bulkUpsert).mockClear();
+    const elsewhere = await run([tool("other__child__do_it")]);
+    expect(elsewhere.success).toBe(false);
+    expect(toolsRepository.bulkUpsert).not.toHaveBeenCalled();
   });
 });

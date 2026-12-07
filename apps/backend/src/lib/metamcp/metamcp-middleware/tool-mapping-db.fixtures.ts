@@ -34,6 +34,8 @@ export interface FakeServerRow {
 export interface FakeMountRow {
   namespaceUuid: string;
   serverUuid: string;
+  /** namespace_server_mappings.status; ACTIVE when omitted. */
+  status?: "ACTIVE" | "INACTIVE";
 }
 
 export interface FakeNamespaceRow {
@@ -47,6 +49,8 @@ export interface FakeMappingRow {
   toolName: string;
   status: "ACTIVE" | "INACTIVE";
   overrideName?: string | null;
+  /** namespace_tool_mappings.override_annotations; none when omitted. */
+  overrideAnnotations?: Record<string, unknown> | null;
 }
 
 export interface FakeToolMappingState {
@@ -74,6 +78,7 @@ export const toolMappingSchemaStub = {
   namespaceServerMappingsTable: {
     namespace_uuid: "nsm.namespace_uuid",
     mcp_server_uuid: "nsm.mcp_server_uuid",
+    status: "nsm.status",
   },
   toolsTable: { uuid: "tools.uuid", name: "tools.name" },
   namespaceToolMappingsTable: {
@@ -139,6 +144,7 @@ const rowsFor = (
               "servers.name": server.name,
               "nsm.namespace_uuid": mount.namespaceUuid,
               "nsm.mcp_server_uuid": mount.serverUuid,
+              "nsm.status": mount.status ?? "ACTIVE",
             },
           ]
         : [];
@@ -153,7 +159,7 @@ const rowsFor = (
       "ntm.override_name": mapping.overrideName ?? null,
       "ntm.override_title": null,
       "ntm.override_description": null,
-      "ntm.override_annotations": null,
+      "ntm.override_annotations": mapping.overrideAnnotations ?? null,
       "tools.name": mapping.toolName,
       "servers.uuid": server?.uuid,
       "servers.name": server?.name,

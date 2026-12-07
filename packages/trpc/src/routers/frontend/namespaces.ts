@@ -27,7 +27,13 @@ import {
   auditActor,
   protectedProcedure,
   router,
+  type ServerDetailLevel,
+  serverDetailLevelOf,
 } from "../../trpc";
+import {
+  type TopologyRemovalImplementations,
+  topologyRemovalProcedures,
+} from "./topology-removal";
 
 // Define the namespaces router with procedure definitions
 // The actual implementation will be provided by the backend
@@ -45,15 +51,16 @@ export const createNamespacesRouter = (
     // Every namespace regardless of owner; reached only through the
     // admin-gated `listAll` procedure below.
     listAll: () => Promise<z.infer<typeof ListNamespacesResponseSchema>>;
-    // `isAdmin`: the namespace response embeds full server objects, so it
-    // carries the same connection-URL / credential redaction contract as the
-    // mcpServers router. Threaded from `ctx.user.role` at the call site.
+    // `detail`: the namespace response embeds server objects, so it carries
+    // the same connection redaction contract as the mcpServers router, decided
+    // the same way (`serverDetailLevelOf`, from the verified request context)
+    // and required.
     get: (
       input: {
         uuid: string;
       },
       userId: string,
-      isAdmin: boolean,
+      detail: ServerDetailLevel,
     ) => Promise<z.infer<typeof GetNamespaceResponseSchema>>;
     getTools: (
       input: z.infer<typeof GetNamespaceToolsRequestSchema>,
@@ -98,10 +105,15 @@ export const createNamespacesRouter = (
       input: z.infer<typeof RefreshNamespaceToolsRequestSchema>,
       userId: string,
       isAdmin: boolean,
+      actor: AuditActor,
     ) => Promise<z.infer<typeof RefreshNamespaceToolsResponseSchema>>;
-  },
+  } & TopologyRemovalImplementations,
 ) => {
   return router({
+    // Leaf-only removal by an admin or the operator key (see
+    // ./topology-removal); the broad `delete` below stays human-only.
+    ...topologyRemovalProcedures(implementations),
+
     // Protected: List all namespaces
     list: protectedProcedure
       .output(ListNamespacesResponseSchema)
@@ -124,13 +136,13 @@ export const createNamespacesRouter = (
 
     // Protected: Get single namespace by UUID
     get: protectedProcedure
-      .input(z.object({ uuid: z.string() }))
+      .input(z.object({ uuid: z.string().uuid() }))
       .output(GetNamespaceResponseSchema)
       .query(async ({ input, ctx }) => {
         return await implementations.get(
           input,
           ctx.user.id,
-          ctx.user.role === "admin",
+          serverDetailLevelOf(ctx),
         );
       }),
 
@@ -156,7 +168,7 @@ export const createNamespacesRouter = (
 
     // Admin only: Delete namespace
     delete: adminProcedure
-      .input(z.object({ uuid: z.string() }))
+      .input(z.object({ uuid: z.string().uuid() }))
       .output(DeleteNamespaceResponseSchema)
       .mutation(async ({ input, ctx }) => {
         return await implementations.delete(
@@ -255,6 +267,7 @@ export const createNamespacesRouter = (
           input,
           ctx.user.id,
           ctx.user.role === "admin",
+          auditActor(ctx),
         );
       }),
   });

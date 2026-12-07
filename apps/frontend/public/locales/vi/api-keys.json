@@ -52,5 +52,12 @@
   "retryRoleLoad": "Thử lại",
   "adminPlane": "Key admin-plane (control-plane / CI)",
   "adminPlaneDescription": "Chỉ dành cho quản trị viên. Xác thực trên control plane (/trpc) với tư cách chủ sở hữu của key, dùng cho CI và tự động hóa. Bị từ chối trên data plane. Loại trừ lẫn nhau với phạm vi endpoint và danh tính acts-as, và key phải thuộc sở hữu của một quản trị viên.",
-  "adminPlaneBadge": "Control plane"
+  "adminPlaneBadge": "Control plane",
+  "adminPlaneScope": "Phạm vi admin-plane",
+  "adminPlaneScopeSync": "Đồng bộ cấu hình (CI)",
+  "adminPlaneScopeSyncDescription": "Chỉ những gì đồng bộ cấu hình và kiểm tra drift hằng ngày gọi tới: đọc server, namespace và endpoint, cùng tạo và cập nhật server. Đây là mặc định, và là thứ mà credential CI nên giữ.",
+  "adminPlaneScopeOperator": "Operator",
+  "adminPlaneScopeOperatorDescription": "Mọi quyền mà Config sync có, cộng thêm bộ công cụ của operator: danh mục key, vô hiệu hóa key, chính sách IP, cấp phát (provisioning), quản lý nhóm truy cập (thành viên, ánh xạ endpoint và công tắc giới hạn) và chính sách công cụ của một namespace, danh sách chỉ đọc người dùng và client OAuth, và tạo một loại key data-plane hẹp (bị khóa vào một danh sách mạng ngắn). Không bao giờ là key admin-plane hay key acts-as, và không bao giờ được vô hiệu hóa người dùng hay quyết định về client OAuth.",
+  "adminPlaneBadgeSync": "Control plane: config sync",
+  "adminPlaneBadgeOperator": "Control plane: operator"
 }

@@ -1,5 +1,6 @@
 import express from "express";
 
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 /**
@@ -13,9 +14,11 @@ import logger from "@/utils/logger";
  * `packages/trpc/src/trpc.ts` or the backend's own) was on that path, and
  * nothing else was: the response was written by Express's built-in final
  * handler, which serialises `err.stack` whenever NODE_ENV is not
- * "production". The production `Dockerfile` and the two root compose files
- * set no NODE_ENV of their own (`.devcontainer/Dockerfile` does, to
- * `development`), though both compose files pass the whole `.env` in through
+ * "production". The production `Dockerfile` used to set no NODE_ENV (its
+ * runner stage now defaults it to `production`; this handler stays
+ * independent of it) and the two root compose files set none of their own
+ * (`.devcontainer/Dockerfile` does, to `development`), though both compose
+ * files pass the whole `.env` in through
  * `env_file:` and `example.env` ships `NODE_ENV=production` on its first
  * line, so that branch is live on any deployment whose `.env` lacks the
  * line and dead on one that kept it. Where it was live, what an
@@ -33,8 +36,10 @@ import logger from "@/utils/logger";
  *    (413), but the BODY is the same two keys either way. A status code
  *    carries no internals; a message can, and body-parser's messages quote
  *    the offending input back.
- *  - anything else: a fixed 500. The full error goes to the server log,
- *    where the operator who needs the stack can read it, and nowhere else.
+ *  - anything else: a fixed 500. The server log keeps the route, error class
+ *    and database codes. Uncaught repository rejections reach this handler
+ *    from /m365/status and /m365/disconnect, so logging the full error would
+ *    copy the query and bound row values into the log.
  *
  * Registered LAST in `index.ts`, after every route mount, because Express
  * dispatches error middleware in registration order — one registered before
@@ -150,6 +155,9 @@ export const errorHandler = (
     return res.status(status).json(BAD_REQUEST_BODY);
   }
 
-  logger.error(`Unhandled error on ${req.method} ${req.path}:`, err);
+  logger.error(
+    `Unhandled error on ${req.method} ${req.path}:`,
+    describeDbError(err),
+  );
   return res.status(500).json(INTERNAL_ERROR_BODY);
 };

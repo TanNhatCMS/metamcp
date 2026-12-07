@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 
 import { ApiKeyCreateInput, ApiKeyUpdateInput } from "@repo/zod-types";
-import { and, desc, eq, isNull, or } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, or } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
 
@@ -12,12 +12,79 @@ import {
   type GlobalIpPolicy,
   type IpPolicyMode,
 } from "@/lib/api-key-ip-policy";
+import {
+  ApiKeyLifecycleRefusal,
+  assertLifecycleTarget,
+  assertReactivationPolicy,
+  assertRemovalConfirmed,
+  assertRenameName,
+  type LifecycleKeyRow,
+  removalBlocker,
+} from "@/lib/api-key-lifecycle-rules";
+import {
+  AdminPlaneOwnerIneligible,
+  ApiKeyMintRefusal,
+  assertEndpointEligible,
+  assertGatewayWideOwnerAllowed,
+  type ValidatedMintRequest,
+} from "@/lib/api-key-mint-rules";
 import { configService } from "@/lib/config.service";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import { db } from "../index";
-import { apiKeysTable, usersTable } from "../schema";
+import { apiKeysTable, endpointsTable, usersTable } from "../schema";
+import { accessGroupsRepository } from "./access-groups.repo";
+import { lockApiKeyName } from "./admin-plane-locks";
 import { shouldTouchLastUsed } from "./api-keys.last-used";
+import type { DbExecutor, DbTransaction } from "./db-executor";
+
+/**
+ * The postgres error behind a failed statement. drizzle wraps the driver's
+ * error (`DrizzleQueryError.cause`), so the code and constraint can be one
+ * level down. Reads only those two fields: the error's message can carry the
+ * statement and its parameters, and nothing here ever returns or logs it.
+ */
+function postgresFailure(error: unknown): {
+  code?: string;
+  constraint?: string;
+} {
+  const read = (value: unknown) => {
+    const candidate = value as { code?: unknown; constraint?: unknown } | null;
+    return {
+      code: typeof candidate?.code === "string" ? candidate.code : undefined,
+      constraint:
+        typeof candidate?.constraint === "string"
+          ? candidate.constraint
+          : undefined,
+    };
+  };
+  const direct = read(error);
+  if (direct.code) return direct;
+  return read((error as { cause?: unknown } | null)?.cause);
+}
+
+/** The unique constraint that makes a name unique per owner (schema.ts). */
+const NAME_PER_USER_CONSTRAINT = "api_keys_name_per_user_idx";
+
+/**
+ * The columns the key lifecycle rules read and a removal records
+ * (lib/api-key-lifecycle-rules `LifecycleKeyRow`). Never `key_hash`.
+ */
+const LIFECYCLE_COLUMNS = {
+  uuid: apiKeysTable.uuid,
+  name: apiKeysTable.name,
+  last4: apiKeysTable.last4,
+  is_active: apiKeysTable.is_active,
+  admin_plane: apiKeysTable.admin_plane,
+  user_id: apiKeysTable.user_id,
+  endpoint_uuid: apiKeysTable.endpoint_uuid,
+  acts_as_user_id: apiKeysTable.acts_as_user_id,
+  allowed_cidrs: apiKeysTable.allowed_cidrs,
+  ip_policy_mode: apiKeysTable.ip_policy_mode,
+  created_at: apiKeysTable.created_at,
+  last_used_at: apiKeysTable.last_used_at,
+};
 
 /**
  * The global IP policy, read live (one config query) only when a key with no
@@ -53,7 +120,62 @@ export class ApiKeysRepository {
     return key;
   }
 
-  async create(input: ApiKeyCreateInput): Promise<{
+  /**
+   * Insert a key. `executor` is the pool by default; a caller that holds a
+   * transaction passes it so the key commits or rolls back with the rest of
+   * that transaction (the agent mint inserts the key and its audit row in one).
+   *
+   * The generated value is a local that never leaves this method except in the
+   * returned object, and nothing here logs or throws with it.
+   */
+  async create(
+    input: ApiKeyCreateInput,
+    executor?: DbExecutor,
+  ): Promise<{
+    uuid: string;
+    name: string;
+    key: string;
+    user_id: string | null;
+    endpoint_uuid: string | null;
+    acts_as_user_id: string | null;
+    created_at: Date;
+  }> {
+    // An admin-plane key is inserted in one transaction with its owner's row
+    // locked FOR SHARE and re-checked: the owner must still be an enabled
+    // administrator. A concurrent disable of that owner takes the row FOR
+    // UPDATE (the account rails, db/repositories/admin-plane-locks), so the
+    // two are ordered and neither reads the other's half-done state: the key
+    // is never created for an owner who was disabled before it, and a disable
+    // that runs after sees the key when it asks what the owner holds.
+    if (input.admin_plane === true) {
+      return await (executor ?? db).transaction(async (tx) => {
+        const owner =
+          typeof input.user_id === "string"
+            ? (
+                await tx
+                  .select({
+                    role: usersTable.role,
+                    disabled: usersTable.disabled,
+                  })
+                  .from(usersTable)
+                  .where(eq(usersTable.id, input.user_id))
+                  .for("share")
+              )[0]
+            : undefined;
+        if (!owner || owner.role !== "admin" || owner.disabled !== false) {
+          throw new AdminPlaneOwnerIneligible();
+        }
+        return this.insertKey(input, tx);
+      });
+    }
+    return this.insertKey(input, executor);
+  }
+
+  /** The insert itself; see `create`. */
+  private async insertKey(
+    input: ApiKeyCreateInput,
+    executor?: DbExecutor,
+  ): Promise<{
     uuid: string;
     name: string;
     key: string;
@@ -64,7 +186,7 @@ export class ApiKeysRepository {
   }> {
     const key = this.generateApiKey();
 
-    const [createdApiKey] = await db
+    const [createdApiKey] = await (executor ?? db)
       .insert(apiKeysTable)
       .values({
         name: input.name,
@@ -88,6 +210,26 @@ export class ApiKeysRepository {
         // repository just persists what it is given (default false = data
         // plane). The CHECK constraints refuse a straddling row regardless.
         admin_plane: input.admin_plane ?? false,
+        // Scope (migration 0043), kept only for an admin-plane key: a
+        // data-plane key is always `sync` (the CHECK refuses anything else), so
+        // a scope supplied alongside admin_plane false is dropped here rather
+        // than trusted. Creation only; nothing updates it afterwards.
+        admin_plane_scope:
+          input.admin_plane === true
+            ? input.admin_plane_scope === "operator"
+              ? "operator"
+              : "sync"
+            : "sync",
+        // IP policy (migration 0041), written with the row so a key that is
+        // meant to be locked is never visible unlocked. Omitted leaves the
+        // column defaults: no list of its own (follow the global policy) and
+        // mode off.
+        ...(input.allowed_cidrs !== undefined
+          ? { allowed_cidrs: input.allowed_cidrs }
+          : {}),
+        ...(input.ip_policy_mode !== undefined
+          ? { ip_policy_mode: input.ip_policy_mode }
+          : {}),
         is_active: input.is_active ?? true,
       })
       .returning({
@@ -107,6 +249,141 @@ export class ApiKeysRepository {
       ...createdApiKey,
       key, // Return the actual key
     };
+  }
+
+  /**
+   * Create a data-plane key on behalf of an admin-plane key, inside the
+   * caller's transaction (rules in lib/api-key-mint-rules.ts). The caller has
+   * already validated the request fields; this does what only the database can
+   * answer, against rows it locks, and then inserts the key WITH its IP policy:
+   *
+   *  - the owner row is locked FOR SHARE and rechecked (it exists and is not
+   *    disabled). A concurrent disable waits for this transaction to finish,
+   *    and a disable that committed first is seen here, so a key is never
+   *    created for an account that was disabled before the insert;
+   *  - an endpoint-scoped key locks the endpoint row FOR SHARE and requires it
+   *    to be public; a restricted one is allowed only when the owner is an
+   *    explicit member of a group mapped to it, asked through this transaction
+   *    (an administrator's role alone does not count, and the request cache is
+   *    not consulted, so a membership removed a moment ago is not honoured from
+   *    a stale answer). The request-time gate stays authoritative, which is why
+   *    the mapping rows are not locked: a removal that commits after this
+   *    check still takes effect on the key's next request;
+   *  - a gateway-wide key is refused for an administrator-role owner, read from
+   *    the locked owner row, so a concurrent role change waits for this
+   *    transaction. For any other owner it is allowed whatever endpoints are
+   *    restricted: reach is decided per request by the owner's membership;
+   *  - the name must not be taken by any key of the same owner. A concurrent
+   *    create of the same name is caught by the unique constraint and refused
+   *    the same way.
+   *
+   * Throws ApiKeyMintRefusal for each; any other failure propagates as is.
+   * Returns the created key, whose raw value the caller hands back once after
+   * the transaction commits. Nothing is logged here.
+   */
+  async mintDataPlaneKey(
+    tx: DbTransaction,
+    request: ValidatedMintRequest,
+  ): Promise<{
+    uuid: string;
+    name: string;
+    key: string;
+    user_id: string | null;
+    endpoint_uuid: string | null;
+    acts_as_user_id: string | null;
+    created_at: Date;
+  }> {
+    const [owner] = await tx
+      .select({
+        id: usersTable.id,
+        disabled: usersTable.disabled,
+        role: usersTable.role,
+      })
+      .from(usersTable)
+      .where(eq(usersTable.id, request.ownerUserId))
+      .for("share");
+    if (!owner || owner.disabled !== false) {
+      throw new ApiKeyMintRefusal("owner_required");
+    }
+
+    if (request.endpointUuid !== null) {
+      const [endpoint] = await tx
+        .select({
+          uuid: endpointsTable.uuid,
+          user_id: endpointsTable.user_id,
+          restricted: endpointsTable.restricted,
+        })
+        .from(endpointsTable)
+        .where(eq(endpointsTable.uuid, request.endpointUuid))
+        .for("share");
+      if (!endpoint) throw new ApiKeyMintRefusal("endpoint_missing");
+      // Asked only for a restricted public endpoint: an unrestricted one needs
+      // no membership, and a private one is refused before membership matters.
+      const ownerIsMappedMember =
+        endpoint.user_id === null && endpoint.restricted
+          ? await accessGroupsRepository.hasEndpointGrant(
+              owner.id,
+              endpoint.uuid,
+              tx,
+            )
+          : false;
+      assertEndpointEligible(endpoint, ownerIsMappedMember);
+    } else {
+      assertGatewayWideOwnerAllowed(owner);
+    }
+
+    const [sameName] = await tx
+      .select({ uuid: apiKeysTable.uuid })
+      .from(apiKeysTable)
+      .where(
+        and(
+          eq(apiKeysTable.user_id, request.ownerUserId),
+          eq(apiKeysTable.name, request.name),
+        ),
+      )
+      .limit(1);
+    if (sameName) throw new ApiKeyMintRefusal("name_taken");
+
+    // The same protection as rename: another owner's data-plane key must
+    // not look like the admin-plane credential a person is trying to contain.
+    const [adminPlaneName] = await tx
+      .select({ uuid: apiKeysTable.uuid })
+      .from(apiKeysTable)
+      .where(
+        and(
+          eq(apiKeysTable.admin_plane, true),
+          eq(apiKeysTable.name, request.name),
+        ),
+      )
+      .limit(1);
+    if (adminPlaneName) throw new ApiKeyMintRefusal("name_admin_plane");
+
+    try {
+      return await this.create(
+        {
+          name: request.name,
+          user_id: request.ownerUserId,
+          endpoint_uuid: request.endpointUuid,
+          acts_as_user_id: null,
+          admin_plane: false,
+          allowed_cidrs: request.allowedCidrs,
+          ip_policy_mode: "enforce",
+          is_active: true,
+        },
+        tx,
+      );
+    } catch (error) {
+      const failure = postgresFailure(error);
+      if (
+        failure.code === "23505" &&
+        failure.constraint === NAME_PER_USER_CONSTRAINT
+      ) {
+        throw new ApiKeyMintRefusal("name_taken");
+      }
+      // Anything else (a driver failure, the key hash constraint) propagates
+      // without its message, which can carry statement parameters.
+      throw new Error("The API key could not be written.");
+    }
   }
 
   // Find all API keys (both public and user-owned). Admin-only surface. LEFT
@@ -135,6 +412,9 @@ export class ApiKeysRepository {
         // Plane flag (migration 0038): so the admin view can label a
         // control-plane key loudly, the way acts-as is labelled.
         admin_plane: apiKeysTable.admin_plane,
+        // Scope (migration 0043): `sync` or `operator`, meaningful only for an
+        // admin-plane key; a data-plane key reads `sync`.
+        admin_plane_scope: apiKeysTable.admin_plane_scope,
         // IP allowlist (migration 0041): the key's own list (NULL = follows
         // the global policy), its mode, and the last address it was used
         // from. None of it is credential material.
@@ -326,7 +606,7 @@ export class ApiKeysRepository {
     } catch (error) {
       logger.debug(
         "Failed to update api_keys.last_used_at (non-fatal):",
-        error,
+        describeDbError(error),
       );
     }
   }
@@ -356,6 +636,9 @@ export class ApiKeysRepository {
     | {
         valid: true;
         key_uuid: string;
+        // The key's scope (migration 0043), normalised here: anything but the
+        // literal `operator` is `sync`.
+        scope: "sync" | "operator";
         disabled: boolean;
         user: {
           id: string;
@@ -379,6 +662,7 @@ export class ApiKeysRepository {
         key_uuid: apiKeysTable.uuid,
         is_active: apiKeysTable.is_active,
         admin_plane: apiKeysTable.admin_plane,
+        admin_plane_scope: apiKeysTable.admin_plane_scope,
         last_used_at: apiKeysTable.last_used_at,
         allowed_cidrs: apiKeysTable.allowed_cidrs,
         ip_policy_mode: apiKeysTable.ip_policy_mode,
@@ -442,6 +726,7 @@ export class ApiKeysRepository {
     return {
       valid: true,
       key_uuid: row.key_uuid,
+      scope: row.admin_plane_scope === "operator" ? "operator" : "sync",
       disabled: row.disabled,
       user: {
         id: row.user_id,
@@ -575,6 +860,7 @@ export class ApiKeysRepository {
   async setIpPolicy(
     uuid: string,
     policy: { allowed_cidrs: string[] | null; ip_policy_mode: IpPolicyMode },
+    executor?: DbExecutor,
   ): Promise<{
     before: { allowed_cidrs: string[] | null; ip_policy_mode: string };
     after: {
@@ -587,7 +873,10 @@ export class ApiKeysRepository {
       last_used_ip: string | null;
     };
   } | null> {
-    return await db.transaction(async (tx) => {
+    // `executor` is the caller's transaction when it holds one (an admin-plane
+    // write records its audit row in the same transaction); the inner
+    // transaction is then a savepoint of it.
+    return await (executor ?? db).transaction(async (tx) => {
       const [before] = await tx
         .select({
           allowed_cidrs: apiKeysTable.allowed_cidrs,
@@ -616,5 +905,349 @@ export class ApiKeysRepository {
       if (!after) return null;
       return { before, after };
     });
+  }
+
+  /**
+   * Lock one key's row and report which plane it is on and the policy it
+   * holds now, inside the caller's transaction, for a policy change that is
+   * judged by the target's kind (an admin-plane key may only leave a
+   * DATA-plane key a narrow enforce policy, and may only narrow an admin-plane
+   * key's policy, judged against the policy read here under the row lock).
+   * Returns null when no key has that uuid. The plane is fixed at creation and
+   * has no setter; the policy is what the lock protects until the write that
+   * follows in the same transaction.
+   */
+  async lockPolicyTarget(
+    tx: DbTransaction,
+    uuid: string,
+  ): Promise<{
+    admin_plane: boolean;
+    allowed_cidrs: string[] | null;
+    ip_policy_mode: string;
+    /** The key's owner; null for a public key. */
+    user_id: string | null;
+    /** The identity an acts-as key exercises; null for any other key. */
+    acts_as_user_id: string | null;
+    /** The owner is an administrator (read, unlocked, after the key lock). */
+    owner_is_admin: boolean;
+  } | null> {
+    const [target] = await tx
+      .select({
+        admin_plane: apiKeysTable.admin_plane,
+        allowed_cidrs: apiKeysTable.allowed_cidrs,
+        ip_policy_mode: apiKeysTable.ip_policy_mode,
+        user_id: apiKeysTable.user_id,
+        acts_as_user_id: apiKeysTable.acts_as_user_id,
+      })
+      .from(apiKeysTable)
+      .where(eq(apiKeysTable.uuid, uuid))
+      .for("update");
+    if (!target) return null;
+    let ownerIsAdmin = false;
+    if (target.user_id !== null) {
+      const [owner] = await tx
+        .select({ role: usersTable.role })
+        .from(usersTable)
+        .where(eq(usersTable.id, target.user_id));
+      ownerIsAdmin = owner?.role === "admin";
+    }
+    return { ...target, owner_is_admin: ownerIsAdmin };
+  }
+
+  /**
+   * One key as the lifecycle rules read it (lib/api-key-lifecycle-rules),
+   * without a lock: for the removal impact read, and for the first read of a
+   * re-activation, which learns which owner and endpoint rows to lock before
+   * it locks the key (the lock order in ./admin-plane-locks puts user and
+   * endpoint rows before key rows). Never the key's hash. Null when no key
+   * has that uuid.
+   */
+  async readLifecycleTarget(
+    uuid: string,
+    executor?: DbExecutor,
+  ): Promise<LifecycleKeyRow | null> {
+    const [row] = await (executor ?? db)
+      .select(LIFECYCLE_COLUMNS)
+      .from(apiKeysTable)
+      .where(eq(apiKeysTable.uuid, uuid));
+    return row ?? null;
+  }
+
+  /** The same row, locked FOR UPDATE in the caller's transaction. */
+  async lockLifecycleTarget(
+    tx: DbTransaction,
+    uuid: string,
+  ): Promise<LifecycleKeyRow | null> {
+    const [row] = await tx
+      .select(LIFECYCLE_COLUMNS)
+      .from(apiKeysTable)
+      .where(eq(apiKeysTable.uuid, uuid))
+      .for("update");
+    return row ?? null;
+  }
+
+  /**
+   * Re-activate one DATA-plane key (`apiKeys.reactivate`), inside the caller's
+   * transaction, judged by lib/api-key-lifecycle-rules against rows locked
+   * here in the documented order: the owner's user row FOR SHARE and the
+   * endpoint row FOR SHARE (as the agent mint takes them, so a concurrent
+   * disable of the owner or change of the endpoint's restriction is ordered
+   * against this write), then the key row FOR UPDATE. The owner and endpoint
+   * of a key have no setter, so the first, unlocked read names the right rows;
+   * a locked row that names others is refused as a retryable conflict.
+   *
+   * Throws ApiKeyLifecycleRefusal for each rule. `unchanged` (the key is
+   * already active) writes nothing, so the caller records no event for it.
+   */
+  async reactivateDataPlaneKey(
+    tx: DbTransaction,
+    uuid: string,
+  ): Promise<
+    | { status: "not_found" }
+    | { status: "unchanged" | "reactivated"; key: LifecycleKeyRow }
+  > {
+    const first = await this.readLifecycleTarget(uuid, tx);
+    if (!first) return { status: "not_found" };
+    // Judged before any lock is taken, so an admin-plane target never holds
+    // its owner's row; judged again on the locked row below.
+    assertLifecycleTarget(first, "reactivate");
+
+    const owner = first.user_id
+      ? ((
+          await tx
+            .select({
+              id: usersTable.id,
+              role: usersTable.role,
+              disabled: usersTable.disabled,
+            })
+            .from(usersTable)
+            .where(eq(usersTable.id, first.user_id))
+            .for("share")
+        )[0] ?? null)
+      : null;
+    const endpoint = first.endpoint_uuid
+      ? ((
+          await tx
+            .select({
+              uuid: endpointsTable.uuid,
+              user_id: endpointsTable.user_id,
+              restricted: endpointsTable.restricted,
+            })
+            .from(endpointsTable)
+            .where(eq(endpointsTable.uuid, first.endpoint_uuid))
+            .for("share")
+        )[0] ?? null)
+      : null;
+
+    const key = await this.lockLifecycleTarget(tx, uuid);
+    if (!key) return { status: "not_found" };
+    if (
+      key.user_id !== first.user_id ||
+      key.endpoint_uuid !== first.endpoint_uuid
+    ) {
+      throw new ApiKeyLifecycleRefusal("key_changed");
+    }
+    assertLifecycleTarget(key, "reactivate");
+    if (key.is_active) return { status: "unchanged", key };
+
+    // The agent mint's rules 3 and 4 (lib/api-key-mint-rules), re-run on the
+    // locked rows with the mint's own predicates.
+    if (!owner || owner.disabled !== false) {
+      throw new ApiKeyLifecycleRefusal("owner_ineligible");
+    }
+    try {
+      if (key.endpoint_uuid !== null) {
+        if (!endpoint)
+          throw new ApiKeyLifecycleRefusal("endpoint_not_eligible");
+        const ownerIsMappedMember =
+          endpoint.user_id === null && endpoint.restricted
+            ? await accessGroupsRepository.hasEndpointGrant(
+                owner.id,
+                endpoint.uuid,
+                tx,
+              )
+            : false;
+        assertEndpointEligible(endpoint, ownerIsMappedMember);
+      } else {
+        assertGatewayWideOwnerAllowed(owner);
+      }
+    } catch (error) {
+      if (error instanceof ApiKeyMintRefusal) {
+        throw new ApiKeyLifecycleRefusal(
+          error.rule === "gateway_wide_admin_owner"
+            ? "gateway_wide_admin_owner"
+            : "endpoint_not_eligible",
+        );
+      }
+      throw error;
+    }
+    // Rule 5: the key's own policy is already narrow, and the kill switch is
+    // off. Re-activation never changes the policy.
+    assertReactivationPolicy(key);
+
+    const [updated] = await tx
+      .update(apiKeysTable)
+      .set({ is_active: true })
+      .where(eq(apiKeysTable.uuid, uuid))
+      .returning(LIFECYCLE_COLUMNS);
+    if (!updated) return { status: "not_found" };
+    return { status: "reactivated", key: updated };
+  }
+
+  /**
+   * Rename one DATA-plane key (`apiKeys.rename`), inside the caller's
+   * transaction, with the key row locked FOR UPDATE. The name must be of the
+   * mint's shape and unused by any other key of the same owner, inactive keys
+   * included; for a public key (no owner) it is judged against the other
+   * public keys. The per-owner unique constraint backs the check against a
+   * concurrent rename to the same name; it does not cover public keys (a NULL
+   * owner is distinct to it), so for those this check is the only one.
+   * `unchanged` writes nothing.
+   */
+  async renameDataPlaneKey(
+    tx: DbTransaction,
+    uuid: string,
+    name: string,
+  ): Promise<
+    | { status: "not_found" }
+    | {
+        status: "unchanged" | "renamed";
+        before: LifecycleKeyRow;
+        after: LifecycleKeyRow;
+      }
+  > {
+    // Read once without a lock to learn the owner whose name lock to take (a
+    // key's owner has no setter), refusing an admin-plane target or a bad name
+    // before any lock is held; judged again on the locked row below.
+    const first = await this.readLifecycleTarget(uuid, tx);
+    if (!first) return { status: "not_found" };
+    assertLifecycleTarget(first, "rename");
+    assertRenameName(name);
+    await lockApiKeyName(tx, first.user_id, name);
+    const before = await this.lockLifecycleTarget(tx, uuid);
+    if (!before) return { status: "not_found" };
+    if (before.user_id !== first.user_id) {
+      throw new ApiKeyLifecycleRefusal("key_changed");
+    }
+    assertLifecycleTarget(before, "rename");
+    if (name === before.name) {
+      return { status: "unchanged", before, after: before };
+    }
+    const [sameName] = await tx
+      .select({ uuid: apiKeysTable.uuid })
+      .from(apiKeysTable)
+      .where(
+        and(
+          before.user_id === null
+            ? isNull(apiKeysTable.user_id)
+            : eq(apiKeysTable.user_id, before.user_id),
+          eq(apiKeysTable.name, name),
+          ne(apiKeysTable.uuid, before.uuid),
+        ),
+      )
+      .limit(1);
+    if (sameName) throw new ApiKeyLifecycleRefusal("name_taken");
+    // No data-plane key may take an admin-plane key's name, whoever owns
+    // either: a person containing the operator or CI key looks for it by name.
+    const [adminPlaneName] = await tx
+      .select({ uuid: apiKeysTable.uuid })
+      .from(apiKeysTable)
+      .where(
+        and(eq(apiKeysTable.admin_plane, true), eq(apiKeysTable.name, name)),
+      )
+      .limit(1);
+    if (adminPlaneName) throw new ApiKeyLifecycleRefusal("name_admin_plane");
+    let after: LifecycleKeyRow | undefined;
+    try {
+      [after] = await tx
+        .update(apiKeysTable)
+        .set({ name })
+        .where(eq(apiKeysTable.uuid, uuid))
+        .returning(LIFECYCLE_COLUMNS);
+    } catch (error) {
+      const failure = postgresFailure(error);
+      if (
+        failure.code === "23505" &&
+        failure.constraint === NAME_PER_USER_CONSTRAINT
+      ) {
+        throw new ApiKeyLifecycleRefusal("name_taken");
+      }
+      throw error;
+    }
+    if (!after) return { status: "not_found" };
+    return { status: "renamed", before, after };
+  }
+
+  /**
+   * Remove one key (`apiKeys.remove`), leaf-only, inside the caller's
+   * transaction: the key row locked FOR UPDATE, then refused unless it is an
+   * inactive DATA-plane key whose current name and state fingerprint the
+   * caller confirmed (lib/api-key-lifecycle-rules). No table references a key
+   * row, so the delete cascades to nothing. Returns the row as it was.
+   */
+  async removeDataPlaneKey(
+    tx: DbTransaction,
+    uuid: string,
+    confirmName: string,
+    fingerprint: string,
+  ): Promise<
+    { status: "not_found" } | { status: "removed"; key: LifecycleKeyRow }
+  > {
+    const key = await this.lockLifecycleTarget(tx, uuid);
+    if (!key) return { status: "not_found" };
+    const blocker = removalBlocker(key);
+    if (blocker) throw new ApiKeyLifecycleRefusal(blocker);
+    assertRemovalConfirmed(key, confirmName, fingerprint);
+    const [deleted] = await tx
+      .delete(apiKeysTable)
+      .where(eq(apiKeysTable.uuid, uuid))
+      .returning({ uuid: apiKeysTable.uuid });
+    if (!deleted) return { status: "not_found" };
+    return { status: "removed", key };
+  }
+
+  /**
+   * Deactivate one key (the containment write), inside the caller's
+   * transaction. Reads the row FOR UPDATE and only then writes, so two
+   * concurrent deactivations make one transition and the second sees the key
+   * already inactive. Writes `is_active` and nothing else: no rename, no
+   * re-activation, no delete, and the scope and policy columns are untouched.
+   *
+   * `unchanged` carries no write, so the caller records no event for it.
+   */
+  async deactivate(
+    tx: DbTransaction,
+    uuid: string,
+  ): Promise<
+    | { status: "not_found" }
+    | {
+        status: "unchanged" | "deactivated";
+        key: { uuid: string; name: string; last4: string; is_active: boolean };
+      }
+  > {
+    const [current] = await tx
+      .select({
+        uuid: apiKeysTable.uuid,
+        name: apiKeysTable.name,
+        last4: apiKeysTable.last4,
+        is_active: apiKeysTable.is_active,
+      })
+      .from(apiKeysTable)
+      .where(eq(apiKeysTable.uuid, uuid))
+      .for("update");
+    if (!current) return { status: "not_found" };
+    if (!current.is_active) return { status: "unchanged", key: current };
+    const [updated] = await tx
+      .update(apiKeysTable)
+      .set({ is_active: false })
+      .where(eq(apiKeysTable.uuid, uuid))
+      .returning({
+        uuid: apiKeysTable.uuid,
+        name: apiKeysTable.name,
+        last4: apiKeysTable.last4,
+        is_active: apiKeysTable.is_active,
+      });
+    if (!updated) return { status: "not_found" };
+    return { status: "deactivated", key: updated };
   }
 }

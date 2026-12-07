@@ -11,7 +11,7 @@ We welcome contributions to MetaMCP! This comprehensive guide will help you get 
 
 Before contributing, ensure you have:
 
-- **Node.js 18+** and **pnpm** installed
+- **Node.js 24.22.3** (the exact version the production image and CI pin; see the `Dockerfile`) and **pnpm** installed
 - **Docker** for running PostgreSQL and testing
 - **Git** for version control
 - **Basic understanding** of TypeScript, React, and MCP protocol
@@ -271,7 +271,7 @@ MetaMCP supports OpenID Connect for enterprise SSO. When working on OIDC feature
     **For OIDC development:**
     
     1. Use a test provider (Auth0, Keycloak)
-    2. Configure redirect URI: `${APP_URL}/api/auth/oauth2/callback/oidc`
+    2. Configure redirect URI: `${APP_URL}/api/auth/callback/oidc`
     3. Test the authentication flow
     4. Verify user creation in database
     5. Enable debug logging for troubleshooting

@@ -9,6 +9,7 @@ import {
   McpServerTypeEnum,
   type NamespaceToolPolicy,
   type OAuthClientRegistrationSource,
+  type ToolListingMode,
 } from "@repo/zod-types";
 import { sql } from "drizzle-orm";
 import {
@@ -342,25 +343,34 @@ export const endpointsTable = pgTable(
     require_scoped_api_key: boolean("require_scoped_api_key")
       .notNull()
       .default(false),
-    // Access-group gate for OAUTH callers (migration 0033). When true, an
-    // OAuth-authenticated user reaches this endpoint only if they are an
-    // administrator or belong to a group mapped to it — see
-    // `lib/endpoint-access-control`. This column governs the OAuth plane ONLY.
+    // Access-group gate (migration 0033). When true, a caller reaches this
+    // endpoint only if they are an administrator or belong to a group mapped to
+    // it — see `lib/endpoint-access-control`. The caller is the signed-in user
+    // of an OAuth token, or the OWNER of an API key (gateway-wide and
+    // endpoint-scoped keys alike); an ownerless key is refused.
     //
-    // The API-key plane is governed by `require_scoped_api_key` above, and the
-    // two are PAIRED by the application layer: every writer that can set
-    // `restricted` true (endpoint create, endpoint update, and the
-    // `setEndpointRestricted` toggle) also forces `require_scoped_api_key` on,
-    // because a restricted endpoint that still admitted unscoped gateway-wide
-    // keys would be confined on the OAuth plane and wide open on the API-key
-    // plane. The pairing is enforced in code rather than as a CHECK constraint
-    // so that pre-existing rows violating it are not rejected at migrate time;
-    // a boot-time warning (see `endpoint-pairing-check`) lists any such rows for
-    // an operator to fix deliberately.
+    // `require_scoped_api_key` above is an independent switch and is not
+    // implied by this one: it only decides whether gateway-wide keys are
+    // accepted at all. No writer ties the two together, and there is no CHECK.
     //
     // Default false = today's behaviour, which is what lets this ship without
     // locking any live connector out while the groups are still being drawn up.
     restricted: boolean("restricted").notNull().default(false),
+    // Provenance of the CURRENT restriction (migration 0047), the marker the
+    // admin-plane un-restrict rail reads (lib/endpoint-namespace-gate). Written
+    // only by the gate, under the endpoint's namespace lock:
+    //  - an actual false-to-true transition stamps `restricted_at` and, when an
+    //    admin-plane key made it, that key's uuid in `restricted_by_api_key_uuid`
+    //    (NULL for a human administrator or an endpoint created restricted);
+    //  - a repeated `true` never creates eligibility: by the same key it
+    //    changes nothing, by anyone else it clears the key uuid;
+    //  - un-restricting clears both, and moving the endpoint to another
+    //    namespace clears the key uuid.
+    // An admin-plane key may roll back only a restriction whose marker names
+    // it and is under 24 hours old; anything else, including every row written
+    // before this column existed, fails closed to a human's decision.
+    restricted_at: timestamp("restricted_at", { withTimezone: true }),
+    restricted_by_api_key_uuid: uuid("restricted_by_api_key_uuid"),
     created_at: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -524,6 +534,15 @@ export const apiKeysTable = pgTable(
     // control-plane key cannot reach the data plane and vice versa. NOT NULL
     // default false so the deploy is inert and no live key changes behaviour.
     admin_plane: boolean("admin_plane").notNull().default(false),
+    // Admin-plane scope (migration 0043): `sync` (what a CI credential holds:
+    // the configuration-sync procedures) or `operator` (adds the operator's
+    // tooling). Only meaningful when admin_plane is true; a data-plane key is
+    // always `sync` (CHECK). Every existing row is `sync`, so the deploy only
+    // removes reach. Set at creation by a human administrator and absent from
+    // every update schema and repository setter: no key can be promoted. The
+    // tRPC layer reads it only on the admin-plane bearer path and treats any
+    // value other than the literal `operator` as `sync`.
+    admin_plane_scope: text("admin_plane_scope").notNull().default("sync"),
     // IP allowlist (migration 0041). NULL = the key has no list of its own and
     // follows the GLOBAL policy (config rows API_KEY_IP_ALLOWED_CIDRS and
     // API_KEY_IP_POLICY_MODE). Non-NULL (even empty) = the key's own list, and
@@ -584,6 +603,16 @@ export const apiKeysTable = pgTable(
     check(
       "api_keys_ip_policy_mode_valid",
       sql`${table.ip_policy_mode} IN ('off', 'audit', 'enforce')`,
+    ),
+    // Admin-plane scope (migration 0043): a row cannot carry a scope the
+    // gateway does not know, and only an admin-plane key can be `operator`.
+    check(
+      "api_keys_admin_plane_scope_valid",
+      sql`${table.admin_plane_scope} IN ('sync', 'operator')`,
+    ),
+    check(
+      "api_keys_admin_plane_scope_requires_admin_plane",
+      sql`${table.admin_plane} = true OR ${table.admin_plane_scope} = 'sync'`,
     ),
   ],
 );
@@ -653,8 +682,10 @@ export const oauthClientsTable = pgTable(
     policy_uri: text("policy_uri"),
     software_id: text("software_id"),
     software_version: text("software_version"),
-    // Which mint path wrote this row. Read by exactly one query: the retention
-    // sweep in db/repositories/oauth.repo.ts, which deletes only 'dcr'.
+    // Which mint path wrote this row. Read by the retention sweeps in
+    // db/repositories/oauth.repo.ts (the DCR sweep deletes only 'dcr', the
+    // client-metadata-document sweep only 'cimd') and by the gates that treat a
+    // 'cimd' row as a cache of a published document (routers/oauth/cimd-*).
     //
     // NULLABLE WITH NO DEFAULT, both on purpose. No default because a
     // forgotten insert path must land as "unknown" (never swept) rather than
@@ -670,6 +701,28 @@ export const oauthClientsTable = pgTable(
     registration_source: text(
       "registration_source",
     ).$type<OAuthClientRegistrationSource>(),
+    // Migration 0042. Whether this client may be used to authorize anyone:
+    // only "approved" lets the authorize, consent, decision and token
+    // endpoints proceed (isOAuthClientApproved in @repo/zod-types).
+    //
+    // DEFAULT 'pending', the fail-closed direction: an insert path that forgets
+    // the column produces a client nobody can use until an administrator
+    // approves it, never one that is quietly usable. Both app write paths set
+    // it explicitly anyway (the DCR door "pending", admin create "approved").
+    // Existing rows were grandfathered once by the migration: admin-created,
+    // legacy and ever-used rows approved, never-used self-registrations
+    // pending. See drizzle/0042_oauth_client_approval.sql.
+    approval_status: text("approval_status").notNull().default("pending"),
+    // The administrator (users.id) who approved a self-registered client, and
+    // when. Taken from the authenticated tRPC session, never from a request
+    // body. NULL for grandfathered and admin-created rows: no approving person
+    // is invented for them. No foreign key, so deleting the administrator's
+    // account does not erase who approved; the audit row is the full record.
+    approved_by: text("approved_by"),
+    approved_at: timestamp("approved_at", { withTimezone: true }),
+    // When an administrator rejected the client. The retention sweep deletes
+    // a rejected self-registration one day after THIS, not after creation.
+    rejected_at: timestamp("rejected_at", { withTimezone: true }),
     created_at: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -678,11 +731,24 @@ export const oauthClientsTable = pgTable(
       .defaultNow(),
   },
   (table) => [
-    // Migration 0029. NULL stays legal — it is the honest value for every row
-    // that predates the column.
+    // Migration 0029, widened by 0046 to admit 'cimd'. NULL stays legal, it is
+    // the honest value for every row that predates the column.
     check(
       "oauth_clients_registration_source_valid",
-      sql`${table.registration_source} IS NULL OR ${table.registration_source} IN ('dcr', 'admin')`,
+      sql`${table.registration_source} IS NULL OR ${table.registration_source} IN ('dcr', 'admin', 'cimd')`,
+    ),
+    // Migration 0042. The status set, enforced by the database so a row
+    // written by hand cannot carry a value the gates have never heard of.
+    check(
+      "oauth_clients_approval_status_valid",
+      sql`${table.approval_status} IN ('approved', 'pending', 'rejected')`,
+    ),
+    // Migration 0042. Decision fields only on the matching status, and a
+    // rejected row always carries its rejection time, which the retention
+    // sweep counts from.
+    check(
+      "oauth_clients_approval_fields_consistent",
+      sql`(${table.approved_by} IS NULL OR ${table.approval_status} = 'approved') AND (${table.approved_at} IS NULL OR ${table.approval_status} = 'approved') AND ((${table.rejected_at} IS NOT NULL) = (${table.approval_status} = 'rejected'))`,
     ),
   ],
 );
@@ -825,6 +891,73 @@ export const oauthRotatedRefreshTokensTable = pgTable(
     // Revocation deletes every marker for a family; the reaper sweeps on expiry.
     index("oauth_rotated_refresh_tokens_family_id_idx").on(table.family_id),
     index("oauth_rotated_refresh_tokens_expires_at_idx").on(table.expires_at),
+  ],
+);
+
+// Spent authorization codes (migration 0045): the replay-detection surface for
+// RFC 6749 section 4.1.2.
+//
+// Redeeming a code is a DELETE ... RETURNING on its hash, so a second
+// redemption finds no row and gets invalid_grant, but the delete also destroys
+// the record that the code produced a token family. One row per redeemed code is
+// written in the SAME transaction as the token pair, keyed on the same sha256
+// the live table uses. A later presentation of the code that carries the same
+// client, redirect and a verifier matching `code_challenge` is a replay: it is
+// audited and, under OAUTH_CODE_REPLAY=revoke, revokes `family_id` through the
+// existing family revoke. The binding checks mean a leaked code alone cannot be
+// used to revoke someone's session. `expires_at` is the code's expiry plus a
+// margin, so rows live about fifteen minutes and `cleanupExpired` reaps them;
+// both foreign keys cascade so no orphan outlives a client or user.
+export const oauthSpentAuthorizationCodesTable = pgTable(
+  "oauth_spent_authorization_codes",
+  {
+    code_hash: text("code_hash").primaryKey(),
+    family_id: uuid("family_id").notNull(),
+    client_id: text("client_id")
+      .notNull()
+      .references(() => oauthClientsTable.client_id, { onDelete: "cascade" }),
+    user_id: text("user_id")
+      .notNull()
+      .references(() => usersTable.id, { onDelete: "cascade" }),
+    redirect_uri: text("redirect_uri").notNull(),
+    code_challenge: text("code_challenge").notNull(),
+    expires_at: timestamp("expires_at", { withTimezone: true }).notNull(),
+    created_at: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    // The reaper sweeps on expiry.
+    index("oauth_spent_authorization_codes_expires_at_idx").on(
+      table.expires_at,
+    ),
+  ],
+);
+
+// Consent requests that have already minted an authorization code (migration
+// 0048). One row per approved signed request, keyed on the request's `cid`,
+// written in the same transaction as the code under the owner's credential
+// lock so one request mints at most one code. Kept until the signed request
+// itself has expired (plus a margin), even after the code is redeemed, then
+// reaped by `cleanupExpired`. Redeeming a code deletes the code row, which is
+// why the marker lives in its own table.
+export const oauthConsumedConsentRequestsTable = pgTable(
+  "oauth_consumed_consent_requests",
+  {
+    request_id: text("request_id").primaryKey(),
+    user_id: text("user_id")
+      .notNull()
+      .references(() => usersTable.id, { onDelete: "cascade" }),
+    expires_at: timestamp("expires_at", { withTimezone: true }).notNull(),
+    created_at: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    // The reaper sweeps on expiry.
+    index("oauth_consumed_consent_requests_expires_at_idx").on(
+      table.expires_at,
+    ),
   ],
 );
 
@@ -1035,7 +1168,8 @@ export const auditLogTable = pgTable(
       .default(sql`gen_random_uuid()`),
     occurred_at: timestamp("occurred_at", { withTimezone: true })
       .notNull()
-      .defaultNow(),
+      // Budget charges begin when inserted, after any transaction lock wait.
+      .default(sql`clock_timestamp()`),
     // user | api_key | oauth_client | anonymous | system. Kept as text
     // rather than a pgEnum: a new actor class must never be able to make an
     // audit INSERT fail, and a failed audit INSERT is a silently missing
@@ -1203,5 +1337,57 @@ export const accessGroupEndpointsTable = pgTable(
     // Same reasoning as the members index: the authorization path filters on
     // endpoint_uuid, which is the PK's trailing column.
     index("access_group_endpoints_endpoint_uuid_idx").on(table.endpoint_uuid),
+  ],
+);
+
+/**
+ * Per-endpoint presentation (migration 0044): title, instructions, tool
+ * listing mode and the output-schema trim, one row per endpoint and only while
+ * something is non-default. No row means today's behaviour.
+ *
+ * A table of its own rather than columns on `endpoints`, for the reasons in the
+ * migration header: the endpoint select list stays untouched, and authorship
+ * stays human-only because no admin-plane procedure writes this table.
+ *
+ * Appended at the end of the file on purpose, and `endpointsTable` is not
+ * edited: that keeps this change out of the region other work on the endpoint
+ * row touches.
+ */
+export const endpointPresentationTable = pgTable(
+  "endpoint_presentation",
+  {
+    endpoint_uuid: uuid("endpoint_uuid")
+      .primaryKey()
+      .references(() => endpointsTable.uuid, { onDelete: "cascade" }),
+    title: text("title"),
+    instructions: text("instructions"),
+    tool_listing: text("tool_listing")
+      .$type<ToolListingMode>()
+      .notNull()
+      .default("full"),
+    omit_output_schemas: boolean("omit_output_schemas")
+      .notNull()
+      .default(false),
+    updated_at: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    // Mirrored from migration 0044 so a fresh `drizzle-kit generate` re-adds
+    // nothing. The regular expressions are written with doubled backslashes
+    // because this is a JS template literal: the SQL must receive the
+    // backslash, not the control character it would otherwise be.
+    check(
+      "endpoint_presentation_tool_listing_check",
+      sql`${table.tool_listing} IN ('full', 'lean')`,
+    ),
+    check(
+      "endpoint_presentation_title_check",
+      sql`${table.title} IS NULL OR (char_length(${table.title}) BETWEEN 1 AND 80 AND ${table.title} !~ '[\\r\\n]')`,
+    ),
+    check(
+      "endpoint_presentation_instructions_check",
+      sql`${table.instructions} IS NULL OR (char_length(${table.instructions}) BETWEEN 1 AND 1500 AND ${table.instructions} !~ '[\\u0001-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]')`,
+    ),
   ],
 );

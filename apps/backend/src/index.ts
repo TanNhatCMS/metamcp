@@ -7,17 +7,20 @@ import { convergeConfiguredAdmins } from "./lib/admin-converge";
 import { warnIfAdminPlaneTokenAuthDisabled } from "./lib/admin-plane-auth";
 import { warnIfApiKeyIpPolicyDisabled } from "./lib/api-key-ip-policy";
 import { authApiCorsMiddleware } from "./lib/cors-policy";
-import { warnOnUnpairedRestrictedEndpoints } from "./lib/endpoint-pairing-check";
-import { globalBodyParser } from "./lib/global-body-parser";
+import { describeDbError } from "./lib/db-error-summary";
 import {
-  buildUpstreamHealthBody,
-  buildUpstreamHealthErrorBody,
-  isAdminHealthRequest,
-} from "./lib/health-upstream";
+  declaredLengthGuard,
+  globalBodyParser,
+} from "./lib/global-body-parser";
+import { createUpstreamHealthHandler } from "./lib/health-upstream-handler";
+import { convergeM365Envelopes } from "./lib/m365/envelope-converge";
 import { initializeRetiredTools } from "./lib/metamcp/retired-tools";
 import { convergeServerBearerTokens } from "./lib/metamcp/server-bearer-converge";
 import { autoNukeStaleSessions } from "./lib/metamcp/session-auto-nuke";
+import { warnIfStdioServersAllowed } from "./lib/metamcp/stdio-policy";
 import { warnIfGatewayBackendSecretUnset } from "./lib/metamcp/url-guard";
+import { assertVerifiedCallerConfig } from "./lib/metamcp/verified-caller";
+import { logOriginPolicyBootState } from "./lib/origin-policy";
 import { initializeIdleServers, initializeOnStartup } from "./lib/startup";
 import { auditContextMiddleware } from "./middleware/audit-context.middleware";
 import { authSigninRateLimitMiddleware } from "./middleware/auth-signin-rate-limit.middleware";
@@ -26,9 +29,37 @@ import { authApiRelay } from "./routers/auth-relay";
 import m365Router from "./routers/m365";
 import mcpProxyRouter from "./routers/mcp-proxy";
 import oauthRouter from "./routers/oauth";
+import { initDcrAutoApproval } from "./routers/oauth/dcr-auto-approval";
+import { initOAuthDcrMode } from "./routers/oauth/dcr-mode";
 import publicEndpointsRouter from "./routers/public-metamcp";
 import trpcRouter from "./routers/trpc";
 import logger from "./utils/logger";
+
+// Refuse to start when one backend is named in both VERIFIED_CALLER_SERVER_NAMES
+// and M365_INJECTED_SERVER_NAMES: that backend would have two writers for its
+// X-Umbrella-User-Id, the header it trusts to say who is calling. At module
+// scope, before any route is registered, so the throw exits the process with
+// the reason instead of reaching start(), whose catch only logs. Logs which
+// backends receive the verified caller when any are named. See
+// ./lib/metamcp/verified-caller.
+assertVerifiedCallerConfig();
+
+// Resolve OAUTH_DCR_MODE (pending | off | open) once, at module scope for the
+// same reason: OAUTH_DCR_MODE=open outside NODE_ENV development or test throws
+// here and stops the process with its reason, and an unknown or empty value is
+// logged as a boot warning (it resolves to off). Every registration request
+// then reads the latched value. See ./routers/oauth/dcr-mode.
+initOAuthDcrMode();
+
+// Resolve OAUTH_DCR_AUTO_APPROVE_POLICY (policy approval of matching
+// self-registrations, consulted in pending mode only) once, beside the mode
+// and before any route mounts. It never throws: a refused document turns
+// policy approval off with one boot warning naming only the reason, and every
+// registration stays pending. The boot line gives active or inactive, the
+// entry count and the policy hash, never the policy itself. Latched, so a
+// policy change means recreating the process. See
+// ./routers/oauth/dcr-auto-approval.
+initDcrAutoApproval();
 
 const app = express();
 
@@ -49,7 +80,27 @@ app.disable("x-powered-by");
 // trust assumption and for why `trust proxy` is deliberately NOT set with it.
 app.use(auditContextMiddleware);
 
-// Global JSON middleware for non-proxy routes.
+// App-wide security response headers, ahead of the body policy and every
+// router. helmet was only mounted per-router on /trpc and /mcp-proxy, so the
+// /api/auth relay (which answers with the session cookie), /health, /metamcp
+// and the OAuth surface each carried whatever the framework left behind: no
+// nosniff, no frame denial, no default CSP. Mounting it here gives them all
+// the same baseline in one place, and ahead of the declared-length guard and
+// the body parsers so the early refusals they send (413, a malformed-body
+// error) carry the baseline too rather than answering bare. The OAuth router's
+// own securityHeaders and the per-router helmet still run afterwards and
+// override the specific headers they set (X-Frame-Options DENY, the OAuth CSP),
+// so this only fills the gaps and never weakens their tighter values. It does
+// not touch the request body or CORS, so the deliberate /api/auth CORS policy
+// mounted below is unaffected.
+app.use(helmet());
+
+// Request-body policy: the declared-length guard, then the per-surface JSON
+// lanes. Both ahead of every router, and the guard ahead of every body parser,
+// including each router's own: it answers 413, from the headers alone, any
+// request on any path or method whose declared Content-Length is over the
+// largest body the frontend forwards (10 MiB). Mounted after the audit context
+// above, which reads no body, so a refusal still carries its request id.
 //
 // The branches live in ./lib/global-body-parser rather than inline here for
 // one reason: this file calls `app.listen()` at module scope and so cannot be
@@ -57,20 +108,8 @@ app.use(auditContextMiddleware);
 // hand-copied these branches into a model app — which stayed green when the
 // real ones were deleted. See that module's header for what each lane does and
 // why the OAuth skip is what makes the 256kb router limit bind at all.
+app.use(declaredLengthGuard);
 app.use(globalBodyParser);
-
-// App-wide security response headers, ahead of every router. helmet was only
-// mounted per-router on /trpc and /mcp-proxy, so the /api/auth relay (which
-// answers with the session cookie), /health, /metamcp and the OAuth surface
-// each carried whatever the framework left behind: no nosniff, no frame
-// denial, no default CSP. Mounting it here gives them all the same baseline in
-// one place. It sits BEFORE the routers on purpose: the OAuth router's own
-// securityHeaders and the per-router helmet still run afterwards and override
-// the specific headers they set (X-Frame-Options DENY, the OAuth CSP), so this
-// only fills the gaps and never weakens their tighter values. It does not touch
-// the request body or CORS, so the deliberate /api/auth CORS policy mounted
-// below is unaffected.
-app.use(helmet());
 
 // Mount OAuth metadata endpoints at root level for .well-known discovery
 app.use(oauthRouter);
@@ -123,7 +162,10 @@ async function start(): Promise<void> {
   try {
     await verifyRuntimeDatabaseRole();
   } catch (err) {
-    logger.error("Runtime DB role check failed (continuing):", err);
+    logger.error(
+      "Runtime DB role check failed (continuing):",
+      describeDbError(err),
+    );
   }
 
   // Startup initialization (must run after DB is reachable/migrations are applied, and before listening)
@@ -140,7 +182,10 @@ async function start(): Promise<void> {
   try {
     await convergeConfiguredAdmins();
   } catch (err) {
-    logger.error("Admin converge: unexpected error (ignored):", err);
+    logger.error(
+      "Admin converge: unexpected error (ignored):",
+      describeDbError(err),
+    );
   }
 
   // Encrypt any legacy plaintext mcp_servers.bearer_token once, then arm the
@@ -154,7 +199,28 @@ async function start(): Promise<void> {
   try {
     await convergeServerBearerTokens();
   } catch (err) {
-    logger.error("Bearer-token converge: unexpected error (ignored):", err);
+    logger.error(
+      "Bearer-token converge: unexpected error (ignored):",
+      describeDbError(err),
+    );
+  }
+
+  // Converge the M365 refresh-token envelopes toward the explicit target in
+  // M365_ENVELOPE_WRITE_VERSION (unset keeps every row as it is and only logs
+  // the version counts; while M365_ENVELOPE_STRICT is on it rewraps nothing and
+  // only counts the v1 rows that need re-enrollment), and log the envelope
+  // posture (strict on/off, effective write version) so it is legible in the
+  // boot log. Before listening, so no
+  // request of this process mints against a half-converged table. Makes no Entra
+  // call and never throws; the outer guard is defence-in-depth, same shape as
+  // its neighbour. See ./lib/m365/envelope-converge.
+  try {
+    await convergeM365Envelopes();
+  } catch (err) {
+    logger.error(
+      "M365 envelope converge: unexpected error (ignored):",
+      describeDbError(err),
+    );
   }
 
   // Auto-nuke pre-deploy `mcp_sessions` rows ONLY when the advertised
@@ -187,7 +253,10 @@ async function start(): Promise<void> {
     // DB call. This outer guard exists so any future refactor that
     // throws out of the helper (e.g. a constructor error) still
     // doesn't crash the gateway on boot.
-    logger.error("Auto-nuke: unexpected error (ignored):", err);
+    logger.error(
+      "Auto-nuke: unexpected error (ignored):",
+      describeDbError(err),
+    );
   }
 
   // Retired-tool map: load it now so the boot log says how many entries are in
@@ -202,17 +271,11 @@ async function start(): Promise<void> {
     logger.error("Retired-tools init: unexpected failure (ignored):", err);
   }
 
-  // Surface any pre-existing endpoint left in the unpaired state
-  // (restricted=true, require_scoped_api_key=false) so an operator can close
-  // the still-open API-key path deliberately. Non-fatal and self-swallowing;
-  // see ./lib/endpoint-pairing-check for why these rows are warned about rather
-  // than auto-migrated.
-  await warnOnUnpairedRestrictedEndpoints();
-
-  // One boot-time signal for the staged rollout of the gateway backend trust
-  // header: absent secret means backends receive no X-Gateway-Auth yet. Kept
-  // near the other boot warnings so the gateway's posture is legible from the
-  // boot log rather than something to prove by hand.
+  // One boot-time signal for the gateway backend trust header: an absent or
+  // short secret means backends receive no X-Gateway-Auth, and backends that
+  // require it refuse every request but their health check. Kept near the
+  // other boot warnings so the gateway's posture is legible from the boot log
+  // rather than something to prove by hand.
   warnIfGatewayBackendSecretUnset();
 
   // One boot-time signal when the admin-plane (control-plane) bearer path has
@@ -225,6 +288,17 @@ async function start(): Promise<void> {
   // is legible in the boot log rather than discovered when a policy that
   // looks enforced is not.
   warnIfApiKeyIpPolicyDisabled();
+
+  // One boot-time signal when stdio MCP servers have been enabled with
+  // ALLOW_STDIO_SERVERS=true, so a deployment that can start child processes
+  // in this container says so in its boot log (see lib/metamcp/stdio-policy).
+  warnIfStdioServersAllowed();
+
+  // One boot-time line for the Origin policy on /metamcp (MCP_ORIGIN_POLICY:
+  // off | audit | enforce, default audit), so the posture is legible from the
+  // boot log. An unrecognised value is an ERROR line here and runs as audit,
+  // never as off. See lib/origin-policy.
+  logOriginPolicyBootState();
 
   // One boot-time signal for the effective DISABLE_BASIC_AUTH state, so the
   // boot log records whether password login is on. Reads the DB-backed setting,
@@ -255,8 +329,15 @@ async function start(): Promise<void> {
 }
 
 start().catch((err) => {
-  console.error("❌ Fatal startup error:", err);
-  // Do not throw - keep consistent with other startup behavior
+  console.error("❌ Fatal startup error:", describeDbError(err));
+  // Exit non-zero rather than return. The rejection happens before
+  // `app.listen()`, so nothing is serving, but the database pools and timers
+  // opened by the imports above keep the event loop alive: a bare return
+  // leaves a process that never listens and never exits, and the container
+  // around it (whose frontend still answers) looks ready with a dead backend.
+  // Exiting lets the entrypoint see the backend gone and stop the container,
+  // so the restart policy and the operator's alerting both get the failure.
+  process.exit(1);
 });
 
 // Graceful shutdown: clean up MCP server pools on SIGTERM/SIGINT
@@ -303,7 +384,8 @@ app.get("/health", (req, res) => {
 // not just whether the gateway process is alive. Docker healthcheck
 // keeps using the cheap /health above; this is the operational view.
 //
-// Returns 200 always. The aggregate `healthy` boolean tells the prober
+// Returns 200 on every computed rollup (a constant 500 only when the rollup
+// itself fails). The aggregate `healthy` boolean tells the prober
 // whether to alarm; the per-server detail tells the operator where to
 // look when it flips. Status returns 200 not 503 because liveness is
 // distinct from rollup health — Kubernetes-style probes can map both.
@@ -312,104 +394,11 @@ app.get("/health", (req, res) => {
 // that decision (and is tested). The liveness rollup stays unauthenticated
 // because that is what external probes consume and gating it would break
 // them; `servers` and `pool` are admin-only.
-app.get("/health/upstream", async (req, res) => {
-  try {
-    const { mcpServersRepository } = await import("./db/repositories");
-    const { mcpServerPool } = await import("./lib/metamcp/mcp-server-pool");
-    const { serverErrorTracker } = await import(
-      "./lib/metamcp/server-error-tracker"
-    );
-
-    const servers = await mcpServersRepository.findAll();
-    const pool = mcpServerPool.getPoolStatus();
-    const poolConfig = mcpServerPool.getPoolConfig();
-    const perServer = pool.perServerCounts ?? {};
-    const lastFailureAt = pool.lastConnectFailureAt ?? {};
-    const lastSuccessAt = pool.lastConnectSuccessAt ?? {};
-    const pingFailures = pool.pingFailures ?? {};
-
-    const details = await Promise.all(
-      servers.map(async (s) => {
-        const inError = await serverErrorTracker.isServerInErrorState(s.uuid);
-        const connectionCount = perServer[s.uuid] ?? 0;
-        const failedAt = lastFailureAt[s.uuid];
-        const succeededAt = lastSuccessAt[s.uuid];
-        // A server is "reachable" unless (a) the ERROR circuit breaker
-        // tripped, or (b) it holds zero live connections AND its most
-        // recent connect attempt failed (the pool clears the failure
-        // stamp on every successful connect). Case (b) is how a
-        // hard-down HTTP/SSE backend looks — those never trip ERROR
-        // because crash counting is STDIO-only. Zero connections with
-        // NO failure stamp is just lazy cold-start: not unhealthy.
-        const reachable =
-          !inError && !(connectionCount === 0 && failedAt !== undefined);
-        return {
-          uuid: s.uuid,
-          name: s.name,
-          in_error: inError,
-          connection_count: connectionCount,
-          reachable,
-          last_connect_failure_at: failedAt
-            ? new Date(failedAt).toISOString()
-            : null,
-          last_connect_success_at: succeededAt
-            ? new Date(succeededAt).toISOString()
-            : null,
-          ping_failures: pingFailures[s.uuid] ?? 0,
-        };
-      }),
-    );
-
-    const totalServers = details.length;
-    const errored = details.filter((d) => d.in_error).length;
-    const unreachable = details.filter((d) => !d.reachable).length;
-    const healthy = unreachable === 0;
-
-    const isAdmin = await isAdminHealthRequest(req);
-
-    res.json(
-      buildUpstreamHealthBody(
-        {
-          healthy,
-          total_servers: totalServers,
-          errored_servers: errored,
-          unreachable_servers: unreachable,
-        },
-        isAdmin
-          ? {
-              pool: {
-                idle: pool.idle,
-                active: pool.active,
-                pending: pool.pending ?? 0,
-                // pending-inclusive so `total` matches what
-                // canCreateConnection's MAX_TOTAL_CONNECTIONS check actually
-                // compares against (getTotalConnectionCount =
-                // idle+active+pending) — a total that silently dropped
-                // in-flight idle creations would read below the cap while the
-                // pool itself refuses new connections at it (2026-07-14 audit
-                // finding).
-                total: pool.idle + pool.active + (pool.pending ?? 0),
-                // Effective caps the pool actually enforces (from
-                // getPoolConfig, the single source of truth), NOT a re-parse
-                // of env with local defaults. The prior payload reported only
-                // the per-server cap and never the global cap, so an operator
-                // debugging saturation could not see it.
-                max_connections_per_server: poolConfig.maxConnectionsPerServer,
-                max_total_connections: poolConfig.maxTotalConnections,
-              },
-              servers: details,
-            }
-          : null,
-      ),
-    );
-  } catch (error) {
-    // Logged here, never serialised: the body is the constant from
-    // ./lib/health-upstream, because this endpoint answers unauthenticated
-    // callers and a driver error's message names internal hosts and SQL.
-    logger.error("/health/upstream failed:", error);
-    res.status(500).json(buildUpstreamHealthErrorBody());
-  }
-});
+//
+// The handler, its rollup arithmetic and the ten-second cache of the
+// anonymous rollup live in ./lib/health-upstream-handler, which is tested;
+// this file cannot be imported by a test because it listens at load.
+app.get("/health/upstream", createUpstreamHealthHandler());
 
 // LAST registration in this file, and it has to stay last. Express dispatches
 // error middleware in registration order, so one mounted above a router never

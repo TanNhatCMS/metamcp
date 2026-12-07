@@ -1,18 +1,29 @@
 import { ConfigKey, ConfigKeyEnum } from "@repo/zod-types";
 
 import { configRepo } from "../db/repositories/config.repo";
+import type { DbExecutor, DbTransaction } from "../db/repositories/db-executor";
 import {
   type GlobalIpPolicy,
   type IpPolicyMode,
   parseStoredGlobalPolicy,
 } from "./api-key-ip-policy";
+import { DEFAULT_MCP_MAX_TOTAL_TIMEOUT_MS } from "./mcp-timeout-defaults";
+
+// Defined in a leaf module (see there); exported from here as before.
+export { DEFAULT_MCP_MAX_TOTAL_TIMEOUT_MS };
 
 export const configService = {
+  // Closed unless the stored value is exactly "false". A missing row (an
+  // install that never ran bootstrap and never touched the setting) and an
+  // unparseable value both read as closed: the setters only ever store
+  // "true" or "false", so anything else is not a decision to open signup.
+  // Bootstrap's own account creation does not depend on this reading: it goes
+  // through the in-process exemption in `bootstrap-signup-override.ts`.
   async isSignupDisabled(): Promise<boolean> {
     const config = await configRepo.getConfig(
       ConfigKeyEnum.enum.DISABLE_SIGNUP,
     );
-    return config?.value === "true";
+    return config?.value !== "false";
   },
 
   async setSignupDisabled(disabled: boolean): Promise<void> {
@@ -23,11 +34,12 @@ export const configService = {
     );
   },
 
+  // Same rule as `isSignupDisabled`: only an explicit "false" opens it.
   async isSsoSignupDisabled(): Promise<boolean> {
     const config = await configRepo.getConfig(
       ConfigKeyEnum.enum.DISABLE_SSO_SIGNUP,
     );
-    return config?.value === "true";
+    return config?.value !== "false";
   },
 
   async setSsoSignupDisabled(disabled: boolean): Promise<void> {
@@ -57,7 +69,12 @@ export const configService = {
     const config = await configRepo.getConfig(
       ConfigKeyEnum.enum.MCP_RESET_TIMEOUT_ON_PROGRESS,
     );
-    return config?.value === "true" || true;
+    // Only an explicit "false" turns it off. Absent or unparseable stays on
+    // (the default), and the setter stores `enabled.toString()`, so "true"
+    // and "false" are the only values it ever writes. This used to read
+    // `=== "true" || true`, which could never be false: the settings toggle
+    // was stored and ignored.
+    return config?.value !== "false";
   },
 
   async setMcpResetTimeoutOnProgress(enabled: boolean): Promise<void> {
@@ -85,7 +102,9 @@ export const configService = {
     const config = await configRepo.getConfig(
       ConfigKeyEnum.enum.MCP_MAX_TOTAL_TIMEOUT,
     );
-    return config?.value ? parseInt(config.value, 10) : 60000;
+    return config?.value
+      ? parseInt(config.value, 10)
+      : DEFAULT_MCP_MAX_TOTAL_TIMEOUT_MS;
   },
 
   async setMcpMaxTotalTimeout(timeout: number): Promise<void> {
@@ -189,24 +208,32 @@ export const configService = {
    * already validated and canonicalised the list; both rows and the snapshots
    * used for the audit/readback share one serialized transaction.
    */
-  async setApiKeyIpPolicy(policy: {
-    mode: IpPolicyMode;
-    cidrs: string[];
-  }): Promise<{ before: GlobalIpPolicy; after: GlobalIpPolicy }> {
-    const snapshots = await configRepo.setConfigs([
-      {
-        id: ConfigKeyEnum.enum.API_KEY_IP_POLICY_MODE,
-        value: policy.mode,
-        description:
-          "Global API-key IP policy mode (off | audit | enforce) for keys with no allowed_cidrs of their own",
-      },
-      {
-        id: ConfigKeyEnum.enum.API_KEY_IP_ALLOWED_CIDRS,
-        value: JSON.stringify(policy.cidrs),
-        description:
-          "Global API-key IP allowlist (JSON array of CIDRs) for keys with no allowed_cidrs of their own",
-      },
-    ]);
+  async setApiKeyIpPolicy(
+    policy: {
+      mode: IpPolicyMode;
+      cidrs: string[];
+    },
+    // The caller's transaction when it holds one, so the write commits or rolls
+    // back with the audit row an admin-plane caller records beside it.
+    executor?: DbExecutor,
+  ): Promise<{ before: GlobalIpPolicy; after: GlobalIpPolicy }> {
+    const snapshots = await configRepo.setConfigs(
+      [
+        {
+          id: ConfigKeyEnum.enum.API_KEY_IP_POLICY_MODE,
+          value: policy.mode,
+          description:
+            "Global API-key IP policy mode (off | audit | enforce) for keys with no allowed_cidrs of their own",
+        },
+        {
+          id: ConfigKeyEnum.enum.API_KEY_IP_ALLOWED_CIDRS,
+          value: JSON.stringify(policy.cidrs),
+          description:
+            "Global API-key IP allowlist (JSON array of CIDRs) for keys with no allowed_cidrs of their own",
+        },
+      ],
+      executor,
+    );
     const parse = (rows: Array<{ id: string; value: string }>) =>
       parseStoredGlobalPolicy(
         rows.find((row) => row.id === ConfigKeyEnum.enum.API_KEY_IP_POLICY_MODE)
@@ -216,6 +243,26 @@ export const configService = {
         )?.value,
       );
     return { before: parse(snapshots.before), after: parse(snapshots.after) };
+  },
+
+  /**
+   * The global API-key IP policy as it will be in force when `tx` commits, read
+   * under the same shared advisory locks the writer takes (see
+   * `configRepo.getConfigsShared`). For the self-lockout rail only; request
+   * authentication keeps using `getApiKeyIpPolicy` above.
+   */
+  async getApiKeyIpPolicyInTransaction(
+    tx: DbTransaction,
+  ): Promise<GlobalIpPolicy & { problems: string[] }> {
+    const rows = await configRepo.getConfigsShared(tx, [
+      ConfigKeyEnum.enum.API_KEY_IP_POLICY_MODE,
+      ConfigKeyEnum.enum.API_KEY_IP_ALLOWED_CIDRS,
+    ]);
+    const value = (id: string) => rows.find((row) => row.id === id)?.value;
+    return parseStoredGlobalPolicy(
+      value(ConfigKeyEnum.enum.API_KEY_IP_POLICY_MODE),
+      value(ConfigKeyEnum.enum.API_KEY_IP_ALLOWED_CIDRS),
+    );
   },
 
   async getConfig(key: ConfigKey): Promise<string | undefined> {

@@ -25,6 +25,7 @@
 
 import {
   createApiKeysRouter,
+  createAppRouter,
   createConfigRouter,
   createUsersRouter,
 } from "@repo/trpc";
@@ -40,6 +41,37 @@ const { loggerMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/utils/logger", () => ({ default: loggerMock }));
+
+// An admin-plane key's writes record their audit row through the change's own
+// transaction (lib/audit/admin-write.ts), awaited, instead of through emit().
+// A stand-in transaction hands that insert to the same capture the emitter's
+// sink feeds, so the row's shape is asserted the same way on both paths. The
+// real transaction, and what happens when its insert fails, are covered
+// against Postgres in admin-write.integration.test.ts and
+// api-key-mint.integration.test.ts.
+const { txAudit } = vi.hoisted(() => ({
+  txAudit: { sink: null as null | ((event: unknown) => void) },
+}));
+vi.mock("../db/index", () => ({
+  db: {
+    transaction: async (callback: (tx: object) => Promise<unknown>) =>
+      callback({}),
+  },
+}));
+vi.mock("../db/repositories/audit-log-tx", () => ({
+  recordAuditInTransaction: vi.fn(async (_tx: unknown, event: unknown) => {
+    txAudit.sink?.(event);
+  }),
+}));
+// TEST-EDIT (change budget): an admin-plane
+// change now opens the key's change budget inside its transaction (a lock and
+// a count statement), which this suite's stand-in transaction cannot run. The
+// budget is pinned in admin-plane-budget.test.ts and against Postgres in
+// admin-plane-rails.integration.test.ts; here it is opened as "no budget".
+vi.mock("../lib/admin-plane-budget", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/admin-plane-budget")>()),
+  openBudget: vi.fn(async () => null),
+}));
 
 // ---------------------------------------------------------------------------
 // Repository / service doubles — the layer under the impls
@@ -68,6 +100,26 @@ const configServiceMock = {
   setMcpMaxAttempts: vi.fn(),
 };
 
+// TEST-EDIT (account rails): an account
+// change now runs in one transaction that locks the enabled administrators
+// and the target first and judges the rails on them. The stand-ins below
+// answer as the rows would for an enabled member target with two enabled
+// administrators; the rails themselves are pinned in account-rails.test.ts and
+// against Postgres in admin-plane-rails.integration.test.ts.
+vi.mock("../db/repositories/admin-plane-locks", () => ({
+  lockAdminPlaneBudget: vi.fn(async () => undefined),
+  lockEndpointNamespaces: vi.fn(async () => undefined),
+  lockAccountTarget: vi.fn(async (_tx: unknown, id: string) => ({
+    target: { id, role: "member", disabled: false },
+    enabledAdminIds: ["admin-1", "admin-2"],
+  })),
+  lockAccountForRevoke: vi.fn(async (_tx: unknown, id: string) => ({
+    id,
+    role: "member",
+    disabled: false,
+  })),
+  ownsActiveAdminPlaneKey: vi.fn(async () => false),
+}));
 vi.mock("../lib/config.service", () => ({
   configService: configServiceMock,
 }));
@@ -98,6 +150,7 @@ const endpointsRepositoryMock = { findByUuid: vi.fn() };
 const mcpServersRepositoryMock = {
   create: vi.fn(),
   update: vi.fn(),
+  updateReportingChange: vi.fn(),
   findByUuid: vi.fn(),
   deleteByUuid: vi.fn(),
   bulkCreate: vi.fn(),
@@ -142,6 +195,7 @@ vi.mock("../lib/metamcp/mcp-server-pool", () => ({
     ensureIdleSessionForNewServer: vi.fn().mockResolvedValue(undefined),
     cleanupIdleSession: vi.fn().mockResolvedValue(undefined),
     invalidateIdleSession: vi.fn().mockResolvedValue(undefined),
+    invalidateServerConnection: vi.fn().mockResolvedValue(undefined),
   },
 }));
 vi.mock("../lib/metamcp/metamcp-server-pool", () => ({
@@ -196,6 +250,12 @@ const adminCtx = {
   audit: AUDIT,
 };
 
+const memberCtx = {
+  user: { id: "member-1", role: "member", email: "m@example.invalid" },
+  session: { id: "s-member" },
+  audit: AUDIT,
+};
+
 /** The full secret an API key mint returns to the caller exactly once. */
 const RAW_API_KEY = "sk_mt_live_do_not_ever_log_this_value";
 
@@ -218,6 +278,7 @@ const usersRouter = () => createUsersRouter(usersImplementations);
 beforeEach(() => {
   vi.clearAllMocks();
   rows = [];
+  txAudit.sink = (event) => rows.push(event as AuditRow);
   setAuditSinkForTesting(async (event) => {
     rows.push(event as AuditRow);
   });
@@ -473,14 +534,12 @@ describe("apikey.create — an admin mints a credential", () => {
     expect(serialized()).not.toContain(RAW_API_KEY);
   });
 
-  // Reactivating (is_active: true) is the reverse of the kill above and must
-  // NOT be filed under apikey.revoke: reversing containment is a distinct
-  // event, the same rule user.enabled.set follows below. This pins the other
-  // side of the verb branch so a future refactor cannot collapse the two
-  // directions into one action and make a reactivation read as a revocation
-  // in the audit trail. The admin-UI deactivate/reactivate toggle exercises
-  // exactly this update path.
-  it("apikey.update is the verb when a key is reactivated (not revoke)", async () => {
+  // Re-activating (is_active: true) is the reverse of the kill above and gets
+  // its own verb: reversing containment is a distinct event, the same rule
+  // user.enabled.set follows below, and "which keys were brought back, by
+  // whom" must be answerable from the action column alone, not mixed into
+  // renames under apikey.update. Only an administrator can re-activate.
+  it("apikey.reactivate is its own verb when an administrator re-activates a key", async () => {
     apiKeysRepositoryMock.updateAsAdmin.mockResolvedValue({
       uuid: API_KEY_UUID,
       name: "grafana-probe",
@@ -497,12 +556,115 @@ describe("apikey.create — an admin mints a credential", () => {
 
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
-      action: "apikey.update",
+      action: "apikey.reactivate",
+      outcome: "success",
+      target_type: "api_key",
       target_id: API_KEY_UUID,
       actor_id: "admin-1",
     });
+    expect(rows[0].detail).toMatchObject({
+      name: "grafana-probe",
+      is_active: true,
+    });
     expect(serialized()).not.toContain(RAW_API_KEY);
   });
+
+  it("writes NOTHING when a member's re-activation is refused, and the refusal reaches the caller as FORBIDDEN", async () => {
+    // Through the real router: an impl that wrapped the refusal in a generic
+    // error would surface as INTERNAL_SERVER_ERROR here.
+    apiKeysRepositoryMock.update.mockResolvedValue({
+      uuid: API_KEY_UUID,
+      name: "member-key",
+      created_at: new Date("2026-08-14T00:00:00.000Z"),
+      is_active: true,
+    });
+
+    await expect(
+      apiKeysRouter()
+        .createCaller(memberCtx)
+        .update({ uuid: API_KEY_UUID, name: "renamed", is_active: true }),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      message: "Only an administrator can re-activate an API key",
+    });
+    await flush();
+
+    expect(apiKeysRepositoryMock.update).not.toHaveBeenCalled();
+    expect(apiKeysRepositoryMock.updateAsAdmin).not.toHaveBeenCalled();
+    expect(rows).toEqual([]);
+  });
+
+  it("writes NOTHING when the re-activation write itself fails", async () => {
+    apiKeysRepositoryMock.updateAsAdmin.mockRejectedValue(
+      new Error("Failed to update API key or API key not found"),
+    );
+
+    await expect(
+      apiKeysRouter().createCaller(adminCtx).update({
+        uuid: API_KEY_UUID,
+        is_active: true,
+      }),
+    ).rejects.toThrow();
+    await flush();
+
+    expect(rows).toEqual([]);
+  });
+
+  it("a member's own deactivation is still filed as apikey.revoke", async () => {
+    apiKeysRepositoryMock.update.mockResolvedValue({
+      uuid: API_KEY_UUID,
+      name: "member-key",
+      created_at: new Date("2026-08-14T00:00:00.000Z"),
+      is_active: false,
+    });
+
+    await apiKeysRouter().createCaller(memberCtx).update({
+      uuid: API_KEY_UUID,
+      is_active: false,
+    });
+    await flush();
+
+    expect(apiKeysRepositoryMock.update).toHaveBeenCalledWith(
+      API_KEY_UUID,
+      "member-1",
+      { name: undefined, is_active: false },
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      action: "apikey.revoke",
+      target_id: API_KEY_UUID,
+      actor_id: "member-1",
+    });
+  });
+
+  it.each([
+    ["a member", "member-1"],
+    ["an administrator", "admin-1"],
+  ])(
+    "a rename by %s stays apikey.update, even when the key it returns is active",
+    async (_label, actorId) => {
+      const renamed = {
+        uuid: API_KEY_UUID,
+        name: "renamed",
+        created_at: new Date("2026-08-14T00:00:00.000Z"),
+        is_active: true,
+      };
+      apiKeysRepositoryMock.update.mockResolvedValue(renamed);
+      apiKeysRepositoryMock.updateAsAdmin.mockResolvedValue(renamed);
+
+      await apiKeysRouter()
+        .createCaller(actorId === "admin-1" ? adminCtx : memberCtx)
+        .update({ uuid: API_KEY_UUID, name: "renamed" });
+      await flush();
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        action: "apikey.update",
+        target_id: API_KEY_UUID,
+        actor_id: actorId,
+      });
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -880,7 +1042,23 @@ describe("mcpserver.create / .update — vendor credentials must never land", ()
 
   it("update — the call that ROTATES a vendor token — records neither", async () => {
     mcpServersRepositoryMock.findByUuid.mockResolvedValue(serverRow);
-    mcpServersRepositoryMock.update.mockResolvedValue(serverRow);
+    // The impl writes through updateReportingChange (it reports whether the
+    // update replaced a credential, which this one does).
+    // TEST-EDIT (SPEC): the repository now also reports the row as locked
+    // before the write, whose credentials differ from the rotated ones, so the
+    // case proves the audit row carries neither the old nor the new value.
+    const previousServerRow = {
+      ...serverRow,
+      env: { VENDOR_API_KEY: "previous-env-secret-do-not-log" },
+      bearerToken: "previous-vendor-bearer-do-not-log",
+      headers: { "X-Api-Key": "previous-header-secret-do-not-log" },
+    };
+    mcpServersRepositoryMock.updateReportingChange.mockResolvedValue({
+      server: serverRow,
+      previous: previousServerRow,
+      destinationOrCredentialChanged: true,
+      ownershipChanged: false,
+    });
     namespaceMappingsRepositoryMock.findNamespacesByServerUuid.mockResolvedValue(
       [],
     );
@@ -912,14 +1090,34 @@ describe("mcpserver.create / .update — vendor credentials must never land", ()
     });
     assertNoVendorSecret();
     expect(serialized()).not.toContain("rotated-vendor-bearer-do-not-log");
+    for (const previous of [
+      "previous-env-secret-do-not-log",
+      "previous-vendor-bearer-do-not-log",
+      "previous-header-secret-do-not-log",
+    ]) {
+      expect(serialized()).not.toContain(previous);
+    }
+    // The fields that changed are named, never valued.
+    expect(rows[0].detail).toMatchObject({
+      changed_fields: ["bearer_token", "env", "headers"],
+    });
   });
 
   it("bulk_import writes NOTHING when every entry was rejected", async () => {
     // Guarded on the write having happened, like every other emit here: an
     // invalid server name never reaches `bulkCreate`, so a row would claim an
-    // import that did not occur.
+    // import that did not occur. A Streamable HTTP entry, so the rejection is
+    // the name check's: a stdio entry is refused before that by default
+    // (mcp-servers.stdio-policy.test.ts).
     await mcpServersImplementations.bulkImport(
-      { mcpServers: { "bad name with spaces": { type: "STDIO" } } } as never,
+      {
+        mcpServers: {
+          "bad name with spaces": {
+            type: "STREAMABLE_HTTP",
+            url: "https://vendor.example.invalid/mcp",
+          },
+        },
+      } as never,
       "admin-1",
       {
         actor_id: "admin-1",
@@ -1032,5 +1230,105 @@ describe("a broken audit sink cannot break an admin mutation", () => {
       actor_id: null,
       actor_label: null,
     });
+  });
+});
+
+describe("an admin-plane (CI) key's mutation is attributed to the key", () => {
+  // The admin-plane request is marked by createContext with the key that
+  // authenticated it (BaseContext.authOrigin). Routed through the full app
+  // router, so the procedure path is the real `frontend.*` one the allowlist
+  // matches.
+  const KEY_UUID = "44444444-4444-4444-8444-444444444444";
+  const adminPlaneCtx = {
+    ...adminCtx,
+    session: { id: "synthetic" },
+    authOrigin: {
+      kind: "admin_plane" as const,
+      key_uuid: KEY_UUID,
+      owner_user_id: "admin-1",
+    },
+  };
+  const serverRow = {
+    uuid: "55555555-5555-4555-8555-555555555555",
+    name: "synced-backend",
+    description: null,
+    type: "STREAMABLE_HTTP",
+    command: null,
+    args: [],
+    env: {},
+    url: "http://backend.internal:8000/mcp",
+    bearerToken: null,
+    headers: {},
+    error_status: "NONE",
+    created_at: new Date("2026-11-11T00:00:00.000Z"),
+    user_id: "admin-1",
+  };
+
+  const appRouter = () =>
+    createAppRouter({
+      frontend: {
+        mcpServers: mcpServersImplementations,
+        config: configImplementations,
+        apiKeys: apiKeysImplementations,
+        users: usersImplementations,
+        tools: toolsImplementations,
+      } as unknown as Parameters<typeof createAppRouter>[0]["frontend"],
+    });
+
+  it("records the key as the actor and keeps the owner beside it", async () => {
+    mcpServersRepositoryMock.create.mockResolvedValue(serverRow);
+
+    await appRouter()
+      .createCaller(adminPlaneCtx as never)
+      .frontend.mcpServers.create({
+        name: serverRow.name,
+        type: "STREAMABLE_HTTP",
+        url: serverRow.url,
+      });
+    await flush();
+
+    const created = rows.filter((r) => r.action === "mcpserver.create");
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({
+      outcome: "success",
+      actor_type: "api_key",
+      actor_id: KEY_UUID,
+      actor_label: "admin@example.invalid",
+      actor_ip: "203.0.113.7",
+      request_id: "req-under-test",
+      target_type: "mcp_server",
+      target_id: serverRow.uuid,
+    });
+    expect(created[0]?.detail).toMatchObject({
+      name: "synced-backend",
+      // The verified scope rides with the key (migration 0043); this request's
+      // origin carries none, which reads as the narrow `sync`.
+      admin_plane: {
+        key_uuid: KEY_UUID,
+        owner_user_id: "admin-1",
+        scope: "sync",
+      },
+    });
+  });
+
+  it("leaves a browser session's row exactly as it was", async () => {
+    mcpServersRepositoryMock.create.mockResolvedValue(serverRow);
+
+    await appRouter()
+      .createCaller(adminCtx as never)
+      .frontend.mcpServers.create({
+        name: serverRow.name,
+        type: "STREAMABLE_HTTP",
+        url: serverRow.url,
+      });
+    await flush();
+
+    const created = rows.filter((r) => r.action === "mcpserver.create");
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({
+      actor_type: "user",
+      actor_id: "admin-1",
+    });
+    expect(created[0]?.detail).not.toHaveProperty("admin_plane");
   });
 });

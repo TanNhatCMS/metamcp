@@ -10,6 +10,7 @@ import {
   generateSecureClientSecret,
   GRANTED_OAUTH_SCOPE,
   isAllowedRedirectUri,
+  stripUnprintableText,
 } from "./utils";
 
 /**
@@ -111,6 +112,13 @@ export const MAX_CONTACTS = 10;
 export const MAX_CONTACT_LENGTH = 255;
 export const MAX_SOFTWARE_ID_LENGTH = 255;
 export const MAX_SOFTWARE_VERSION_LENGTH = 64;
+
+/**
+ * The name a registration without one is stored under. Exported because the
+ * registration policy (./dcr-auto-approval) refuses it as an entry name: an
+ * omitted name must never match.
+ */
+export const DEFAULT_CLIENT_NAME = "Unnamed MCP Client";
 
 type RegistrationRejection = Extract<ClientRegistrationResult, { ok: false }>;
 
@@ -355,7 +363,15 @@ export function buildClientRegistration(
     client: {
       client_id: clientId,
       client_secret: clientSecret,
-      client_name: (client_name as string) || "Unnamed MCP Client",
+      // Control, bidi and zero-width characters are stripped, the same
+      // treatment a client metadata document's name gets, so the consent screen
+      // and the admin list show what was typed rather than a reordered or
+      // partly hidden name. A name that is only such characters falls back to
+      // the default.
+      client_name:
+        (typeof client_name === "string"
+          ? stripUnprintableText(client_name)
+          : "") || DEFAULT_CLIENT_NAME,
       redirect_uris: redirect_uris as string[],
       grant_types: clientGrantTypes as string[],
       response_types: clientResponseTypes as string[],

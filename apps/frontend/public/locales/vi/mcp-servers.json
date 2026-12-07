@@ -19,6 +19,8 @@
   "urlPlaceholder": "https://example.com/sse|mcp",
   "bearerToken": "Bearer Token",
   "bearerTokenPlaceholder": "Nhập bearer token",
+  "clearBearerToken": "Xóa bearer token đã lưu khi lưu",
+  "bearerTokenUrlChangeHelp": "Để trống token để giữ lại token đã lưu. Nếu bạn đổi URL, hãy nhập token mới hoặc xóa token đã lưu: gateway không gửi token đã lưu tới một địa chỉ mới.",
   "headers": "Header tùy chỉnh",
   "headersPlaceholder": "TÊN=giá_trị (mỗi dòng một cặp)",
   "ownership": "Quyền sở hữu",
@@ -215,5 +217,9 @@
     "noToolsFromMcp": "Không tìm thấy công cụ nào trên MCP server",
     "failedToFetchTools": "Không thể lấy danh sách công cụ từ MCP server",
     "failedToSaveTools": "Không thể lưu công cụ"
+  },
+  "toolListTruncated": {
+    "repeatedCursor": "Server đã trả về một con trỏ trang mà nó đã trả về trước đó, nên chỉ {{count}} công cụ đầu tiên được đọc. Danh sách công cụ đã lưu không bị thay đổi.",
+    "pageCap": "Danh sách công cụ của server đã vượt quá {{pages}} trang, nên chỉ {{count}} công cụ đầu tiên được đọc. Danh sách công cụ đã lưu không bị thay đổi."
   }
 }

@@ -37,6 +37,18 @@ vi.mock("../../../db/schema", () => ({}));
 // Heavy-import stubs — `handlers.ts` pulls in the full mcpServerPool
 // + config service + fetch-metamcp chain. Stub them so the test runs
 // in <1s without a postgres or live backend.
+// A pass-through spy: the tests read whether an audit cause was built at all.
+vi.mock("../../../lib/metamcp/audit-listing-log", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("../../../lib/metamcp/audit-listing-log")
+    >();
+  return {
+    ...actual,
+    describeListingFailure: vi.fn(actual.describeListingFailure),
+  };
+});
+
 vi.mock("../../../lib/config.service", () => ({
   configService: {
     getMcpResetTimeoutOnProgress: vi.fn().mockResolvedValue(true),
@@ -49,24 +61,39 @@ const fakeServerParams: Record<string, { name?: string }> = {
   "server-autotask": { name: "autotask" },
 };
 
+// Servers mounted but error-gated: only an audit listing reads them
+// (getNamespaceListingServers), to say why each is absent (#239).
+const fakeErrorGatedParams: Record<string, { name?: string }> = {};
+
 vi.mock("../../../lib/metamcp/fetch-metamcp", () => ({
   getMcpServers: vi.fn().mockImplementation(async () => fakeServerParams),
+  getNamespaceListingServers: vi.fn().mockImplementation(async () => ({
+    routable: fakeServerParams,
+    errorGated: fakeErrorGatedParams,
+  })),
 }));
 
-const { invalidateServerConnectionMock, getSessionMock, loggerErrorMock } =
-  vi.hoisted(() => ({
-    invalidateServerConnectionMock: vi.fn(),
-    getSessionMock: vi.fn(),
-    loggerErrorMock: vi.fn(),
-  }));
+const {
+  invalidateServerConnectionMock,
+  getSessionMock,
+  loggerErrorMock,
+  loggerWarnMock,
+  loggerInfoMock,
+} = vi.hoisted(() => ({
+  invalidateServerConnectionMock: vi.fn(),
+  getSessionMock: vi.fn(),
+  loggerErrorMock: vi.fn(),
+  loggerWarnMock: vi.fn(),
+  loggerInfoMock: vi.fn(),
+}));
 
 // Real logger writes to console; mock it so the DEGRADED-tripwire
 // tests can assert on the emitted lines.
 vi.mock("@/utils/logger", () => ({
   default: {
     error: loggerErrorMock,
-    warn: vi.fn(),
-    info: vi.fn(),
+    warn: loggerWarnMock,
+    info: loggerInfoMock,
     debug: vi.fn(),
   },
 }));
@@ -75,6 +102,9 @@ vi.mock("../../../lib/metamcp/mcp-server-pool", () => ({
   mcpServerPool: {
     invalidateServerConnection: invalidateServerConnectionMock,
     getSession: getSessionMock,
+    // Every failed client here still holds its pool slot, so a recovery
+    // invalidates exactly as before (session-recovery.ts).
+    isPooledClient: () => true,
   },
 }));
 
@@ -100,9 +130,18 @@ vi.mock(
 // purposes — we test originalCallToolHandler / createOriginalListToolsHandler
 // directly, so the middleware composition isn't exercised here.
 
+import { configService } from "../../../lib/config.service";
 import {
+  describeListingFailure,
+  ERROR_GATED_CAUSE,
+  SEPARATOR_CAUSE,
+} from "../../../lib/metamcp/audit-listing-log";
+import { setAuditRecorderForTesting } from "../../../lib/metamcp/metamcp-middleware/auditing.functional";
+import {
+  createMiddlewareEnabledHandlers,
   createOriginalCallToolHandler,
   createOriginalListToolsHandler,
+  resetBridgeAuditSchemasForTesting,
 } from "./handlers";
 
 type FakeClient = {
@@ -383,6 +422,136 @@ describe("OpenAPI bridge — tools/list DEGRADED tripwire", () => {
     ).toBe(true);
   });
 
+  describe("a server whose listing step rejects before the per-server catch", () => {
+    // getSession and the configService reads run before the `try` in the
+    // per-server callback, so a throw there rejects the callback instead of
+    // reaching the catch that counts the server. Before this the client-facing
+    // listing dropped the server with no DEGRADED line and no cause.
+    const healthy = () =>
+      makeFakeSession(
+        vi.fn().mockResolvedValue({
+          tools: [{ name: "resolve_id", description: "d", inputSchema: {} }],
+        }),
+      );
+    const listWithTwoServers = async () => {
+      fakeServerParams["server-other"] = { name: "other" };
+      try {
+        return await createOriginalListToolsHandler()(
+          { method: "tools/list", params: {} },
+          { namespaceUuid: "ns-1", sessionId: "openapi_ns-1" },
+        );
+      } finally {
+        delete fakeServerParams["server-other"];
+      }
+    };
+    const errorCallsFor = (server: string) =>
+      loggerErrorMock.mock.calls.filter(
+        (c) => String(c[0]) === `Error preparing tools listing for: ${server}`,
+      );
+
+    it("counts a rejecting getSession without logging its raw reason, and still returns the other servers' tools", async () => {
+      const refusal = new Error("pool refused: password=SECRET");
+      getSessionMock.mockImplementation(async (_sid: string, uuid: string) => {
+        if (uuid === "server-autotask") throw refusal;
+        return healthy();
+      });
+
+      const result = await listWithTwoServers();
+
+      expect(result.tools.map((t) => t.name)).toEqual(["other__resolve_id"]);
+      const logged = errorCallsFor("autotask");
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toEqual([
+        "Error preparing tools listing for: autotask",
+      ]);
+      expect(JSON.stringify(loggerErrorMock.mock.calls)).not.toContain(
+        "SECRET",
+      );
+      expect(errorCallsFor("other")).toHaveLength(0);
+      const messages = loggerErrorMock.mock.calls.map((c) => String(c[0]));
+      expect(messages).toContain(
+        "tools/list DEGRADED for namespace ns-1 (OpenAPI bridge): 1/2 backend server(s) failed (autotask); returning 1 tools",
+      );
+    });
+
+    it("counts a rejecting configService read without logging its raw reason, and still returns the other servers' tools", async () => {
+      const unreachable = new Error("config store unreachable");
+      getSessionMock.mockImplementation(async () => healthy());
+      // One rejection: whichever server reads the timeout first fails, the
+      // other reads it normally.
+      vi.mocked(configService.getMcpTimeout).mockRejectedValueOnce(unreachable);
+
+      const result = await listWithTwoServers();
+
+      expect(result.tools).toHaveLength(1);
+      const logged = [...errorCallsFor("autotask"), ...errorCallsFor("other")];
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toHaveLength(1);
+      const degraded = loggerErrorMock.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.includes("DEGRADED"));
+      expect(degraded).toHaveLength(1);
+      expect(degraded[0]).toMatch(
+        /\(OpenAPI bridge\): 1\/2 backend server\(s\) failed \((autotask|other)\); returning 1 tools$/,
+      );
+    });
+
+    it("names a lone rejected server in the DEGRADED line, and the response is unchanged", async () => {
+      getSessionMock.mockRejectedValue(new Error("pool refused"));
+
+      const result = await createOriginalListToolsHandler()(
+        { method: "tools/list", params: {} },
+        { namespaceUuid: "ns-1", sessionId: "openapi_ns-1" },
+      );
+
+      expect(result).toEqual({ tools: [] });
+      const messages = loggerErrorMock.mock.calls.map((c) => String(c[0]));
+      expect(messages).toContain(
+        "tools/list DEGRADED for namespace ns-1 (OpenAPI bridge): 1/1 backend server(s) failed (autotask); returning 0 tools",
+      );
+      expect(loggerInfoMock).not.toHaveBeenCalled();
+      expect(loggerWarnMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("never builds an audit cause for a client-facing listing", async () => {
+    // Four failures on the client-facing path: the pool answers null, the
+    // acquisition rejects, a config read rejects, and the backend request
+    // throws. Each site's cause is lazy, so none reaches the formatter an
+    // audit listing pays for (it is the one that scrubs and bounds a message).
+    const spy = vi.mocked(describeListingFailure);
+    spy.mockClear();
+    const handler = createOriginalListToolsHandler();
+    const list = () =>
+      handler(
+        { method: "tools/list", params: {} },
+        { namespaceUuid: "ns-1", sessionId: "openapi_ns-1" },
+      );
+
+    getSessionMock.mockResolvedValue(null);
+    await list();
+    getSessionMock.mockRejectedValue(new Error("pool refused"));
+    await list();
+    getSessionMock.mockResolvedValue(
+      makeFakeSession(vi.fn().mockResolvedValue({ tools: [] })),
+    );
+    vi.mocked(configService.getMcpTimeout).mockRejectedValueOnce(
+      new Error("config store unreachable"),
+    );
+    await list();
+    getSessionMock.mockResolvedValue(
+      makeFakeSession(vi.fn().mockRejectedValue(new Error("boom"))),
+    );
+    await list();
+
+    const degraded = loggerErrorMock.mock.calls.filter((c) =>
+      String(c[0]).includes("DEGRADED"),
+    );
+    expect(degraded).toHaveLength(4);
+    expect(spy).not.toHaveBeenCalled();
+    expect(loggerInfoMock).not.toHaveBeenCalled();
+  });
+
   it("stays silent when every backend answers", async () => {
     const healthy = makeFakeSession(
       vi.fn().mockResolvedValue({
@@ -401,5 +570,379 @@ describe("OpenAPI bridge — tools/list DEGRADED tripwire", () => {
     expect(result.tools[0].name).toBe("autotask__resolve_id");
     const messages = loggerErrorMock.mock.calls.map((c) => String(c[0]));
     expect(messages.some((m) => m.includes("DEGRADED"))).toBe(false);
+  });
+});
+
+describe("OpenAPI bridge: argument shape for callers that never list (n8n)", () => {
+  // n8n posts to <namespace>/api/<tool> and never reads openapi.json in the
+  // same breath, so before this the bridge recorded counts only for every
+  // call. The bridge now lists for its own audit after the call.
+  const backendTools = (properties: Record<string, object>) => ({
+    tools: [{ name: "search", inputSchema: { type: "object", properties } }],
+  });
+  const answer: CallToolResult = { content: [{ type: "text", text: "found" }] };
+
+  function backend(
+    listing: () => Promise<unknown>,
+  ): ReturnType<typeof makeFakeSession> {
+    return makeFakeSession(
+      vi.fn(async (req: { method: string }) =>
+        req.method === "tools/list" ? listing() : answer,
+      ),
+    );
+  }
+
+  const callThroughBridge = (namespace: string, args: unknown) => {
+    const { callToolWithMiddleware, handlerContext } =
+      createMiddlewareEnabledHandlers(`openapi_${namespace}`, namespace, "n8n");
+    return callToolWithMiddleware(
+      {
+        method: "tools/call",
+        params: {
+          name: "autotask__search",
+          arguments: args as Record<string, unknown>,
+        },
+      },
+      handlerContext,
+    );
+  };
+
+  // The cause lines an audit listing logs, one per server it could not list.
+  const auditCauses = () =>
+    loggerInfoMock.mock.calls
+      .map((c) => String(c[0]))
+      .filter((line) => line.includes("audit listing for namespace"));
+  // What the log panels count as failures; these lines must stay out of it.
+  const PANEL_WORDS = /\b(error|fatal|panic|exception)\b/i;
+
+  let recorder: ReturnType<typeof vi.fn<(entry: any) => Promise<void>>>;
+  beforeEach(() => {
+    resetBridgeAuditSchemasForTesting();
+    invalidateServerConnectionMock.mockReset();
+    getSessionMock.mockReset();
+    loggerErrorMock.mockReset();
+    loggerWarnMock.mockReset();
+    loggerInfoMock.mockReset();
+    vi.mocked(describeListingFailure).mockClear();
+    recorder = vi.fn().mockResolvedValue(undefined);
+    setAuditRecorderForTesting(recorder);
+  });
+  afterEach(() => {
+    setAuditRecorderForTesting(null);
+  });
+
+  it("stores the declared keys and the enum selector value, never a caller-chosen key", async () => {
+    getSessionMock.mockResolvedValue(
+      backend(async () =>
+        backendTools({ mode: { enum: ["list"] }, q: {}, limit: {} }),
+      ),
+    );
+
+    const result = await callThroughBridge("ns-a", {
+      mode: "list",
+      q: "printer",
+      Alice_Smith: 1,
+    });
+
+    expect(result).toBe(answer);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+    expect(recorder.mock.calls[0][0]).toMatchObject({
+      session_id: "openapi_ns-a",
+      client_name: "n8n",
+      success: true,
+      args_shape: {
+        keys: ["mode", "q"],
+        sel: { mode: "list" },
+        unknown_keys: 1,
+      },
+    });
+    expect(JSON.stringify(recorder.mock.calls[0][0].args_shape)).not.toContain(
+      "Alice_Smith",
+    );
+  });
+
+  it("a failed bridge listing keeps the count-only shape, the call succeeds, and no DEGRADED line is logged", async () => {
+    getSessionMock.mockResolvedValue(
+      backend(async () => {
+        throw new Error("listing unavailable");
+      }),
+    );
+
+    const result = await callThroughBridge("ns-a", { mode: "list", q: "x" });
+
+    expect(result).toBe(answer);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+    expect(recorder.mock.calls[0][0].args_shape).toEqual({
+      keys: [],
+      unverified_keys: 2,
+    });
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+    // The listing's cause is in the log: the server and the class and message
+    // of what the backend request threw, no tool arguments.
+    expect(auditCauses()).toEqual([
+      "OpenAPI bridge: audit listing for namespace ns-a did not list server autotask: Err*: listing unavailable",
+    ]);
+    expect(describeListingFailure).toHaveBeenCalledTimes(1);
+    expect(auditCauses()[0]).not.toMatch(PANEL_WORDS);
+  });
+
+  it("an audit listing's lost session cannot invalidate concurrent calls' connections", async () => {
+    getSessionMock.mockResolvedValue(
+      backend(async () => {
+        throw new Error(sessionLostEnvelope);
+      }),
+    );
+
+    expect(await callThroughBridge("ns-a", { mode: "list" })).toBe(answer);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+    expect(invalidateServerConnectionMock).not.toHaveBeenCalled();
+    expect(recorder.mock.calls[0][0].args_shape).toEqual({
+      keys: [],
+      unverified_keys: 1,
+    });
+  });
+
+  it("a failed audit session acquisition emits one warning and preserves the call", async () => {
+    getSessionMock
+      .mockResolvedValueOnce(backend(async () => backendTools({ q: {} })))
+      .mockRejectedValueOnce(new Error("session acquisition unavailable"));
+
+    expect(await callThroughBridge("ns-a", { q: "x" })).toBe(answer);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+    expect(recorder.mock.calls[0][0].args_shape).toEqual({
+      keys: [],
+      unverified_keys: 1,
+    });
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+    expect(loggerWarnMock).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("could not list 1 server(s) (autotask)"),
+    );
+    // Rejected before the per-server catch: counted, and now says why.
+    expect(auditCauses()).toEqual([
+      "OpenAPI bridge: audit listing for namespace ns-a did not list server autotask: Err*: session acquisition unavailable",
+    ]);
+    expect(auditCauses()[0]).not.toMatch(PANEL_WORDS);
+  });
+
+  it("an audit listing the pool cannot serve names the reason, and the call is unchanged", async () => {
+    getSessionMock
+      .mockResolvedValueOnce(backend(async () => backendTools({ q: {} })))
+      .mockResolvedValueOnce(null);
+
+    expect(await callThroughBridge("ns-a", { q: "x" })).toBe(answer);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+    expect(recorder.mock.calls[0][0].args_shape).toEqual({
+      keys: [],
+      unverified_keys: 1,
+    });
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+    expect(auditCauses()).toEqual([
+      "OpenAPI bridge: audit listing for namespace ns-a did not list server autotask: the pool returned no session (server gated, at the connection cap, or backend unreachable)",
+    ]);
+    expect(auditCauses()[0]).not.toMatch(PANEL_WORDS);
+  });
+
+  it("an audit listing names a server whose name holds the tool-name separator", async () => {
+    fakeServerParams["server-separator"] = { name: "a__b\npassword=SECRET" };
+    getSessionMock.mockResolvedValue(
+      backend(async () => backendTools({ q: {} })),
+    );
+
+    try {
+      expect(await callThroughBridge("ns-a", { q: "x" })).toBe(answer);
+      await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+      expect(auditCauses()).toContain(
+        "OpenAPI bridge: audit listing for namespace ns-a did not list server a__bpassword=[redacted]: the server name contains the tool-name separator",
+      );
+      expect(loggerWarnMock).toHaveBeenCalledWith(
+        "OpenAPI bridge: audit listing for namespace ns-a could not list 1 server(s) (a__bpassword=[redacted]); calls to their tools keep the count-only args_shape",
+      );
+      expect(loggerErrorMock).not.toHaveBeenCalled();
+    } finally {
+      delete fakeServerParams["server-separator"];
+    }
+  });
+
+  it("a served listing writes no audit cause line", async () => {
+    getSessionMock.mockRejectedValue(new Error("pool refused"));
+
+    await createOriginalListToolsHandler()(
+      { method: "tools/list", params: {} },
+      { namespaceUuid: "ns-a", sessionId: "openapi_ns-a" },
+    );
+
+    expect(auditCauses()).toEqual([]);
+  });
+
+  it("a failed listing of the routing winner cannot verify keys from a colliding server", async () => {
+    const first = backend(async () => {
+      throw new Error("listing unavailable");
+    });
+    const second = backend(async () => backendTools({ Alice_Smith: {} }));
+    fakeServerParams["server-autotask-2"] = { name: "autotask!" };
+    getSessionMock.mockImplementation(
+      async (_sessionId: string, serverUuid: string) =>
+        serverUuid === "server-autotask-2" ? second : first,
+    );
+
+    try {
+      expect(await callThroughBridge("ns-a", { Alice_Smith: 1 })).toBe(answer);
+      await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+      expect(recorder.mock.calls[0][0].args_shape).toEqual({
+        keys: [],
+        unverified_keys: 1,
+      });
+    } finally {
+      delete fakeServerParams["server-autotask-2"];
+    }
+  });
+
+  it("each namespace's bridge session keeps its own snapshot, and a namespace lists once per interval", async () => {
+    const first = backend(async () =>
+      backendTools({ mode: { enum: ["list"] }, q: {} }),
+    );
+    const second = backend(async () =>
+      backendTools({ mode: { enum: ["Alice_Smith"] }, Alice_Smith: {} }),
+    );
+    getSessionMock.mockImplementation(async (sessionId: string) =>
+      sessionId === "openapi_ns-a" ? first : second,
+    );
+    const args = { mode: "Alice_Smith", Alice_Smith: 1, q: "x" };
+
+    await callThroughBridge("ns-a", args);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(1));
+    await callThroughBridge("ns-b", args);
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(2));
+    await callThroughBridge("ns-a", { mode: "list" });
+    await vi.waitFor(() => expect(recorder).toHaveBeenCalledTimes(3));
+
+    const shapes = recorder.mock.calls.map((c) => c[0].args_shape);
+    expect(shapes[0]).toEqual({
+      keys: ["mode", "q"],
+      sel: { mode: "?" },
+      unknown_keys: 1,
+    });
+    expect(shapes[1]).toEqual({
+      keys: ["Alice_Smith", "mode"],
+      sel: { mode: "Alice_Smith" },
+      unknown_keys: 1,
+    });
+    expect(shapes[2]).toEqual({ keys: ["mode"], sel: { mode: "list" } });
+    const listingsOn = (session: ReturnType<typeof backend>) =>
+      session.client.request.mock.calls.filter(
+        ([req]) => (req as { method: string }).method === "tools/list",
+      ).length;
+    expect(listingsOn(first)).toBe(1);
+    expect(listingsOn(second)).toBe(1);
+  });
+});
+
+describe("OpenAPI bridge: an audit listing explains an error-gated server (#239)", () => {
+  // A server whose mcp_servers.error_status is set is never connected to, so
+  // it is absent from the snapshot. The audit lines explain every other absent
+  // server; this one case read as unexplained. Transport-level fake: the pool
+  // session and the fetch-metamcp read are the only seams.
+  const healthy = () =>
+    makeFakeSession(
+      vi.fn().mockResolvedValue({
+        tools: [{ name: "resolve_id", description: "d", inputSchema: {} }],
+      }),
+    );
+  const auditList = () =>
+    createOriginalListToolsHandler(false, { audit: true })(
+      { method: "tools/list", params: {} },
+      { namespaceUuid: "ns-1", sessionId: "openapi_ns-1" },
+    );
+  const causes = () =>
+    loggerInfoMock.mock.calls
+      .map((c) => String(c[0]))
+      .filter((line) => line.includes("audit listing for namespace"));
+  const PANEL_WORDS = /\b(error|fatal|panic|exception)\b/i;
+
+  beforeEach(() => {
+    getSessionMock.mockReset();
+    getSessionMock.mockResolvedValue(healthy());
+    loggerErrorMock.mockReset();
+    loggerWarnMock.mockReset();
+    loggerInfoMock.mockReset();
+  });
+  afterEach(() => {
+    for (const key of Object.keys(fakeErrorGatedParams)) {
+      delete fakeErrorGatedParams[key];
+    }
+  });
+
+  it("logs exactly one cause line for the gated server and none for the listed one", async () => {
+    fakeErrorGatedParams["server-ninja"] = { name: "ninja" };
+
+    const result = await auditList();
+
+    expect(result.tools.map((t) => t.name)).toEqual(["autotask__resolve_id"]);
+    expect(causes()).toEqual([
+      `OpenAPI bridge: audit listing for namespace ns-1 did not list server ninja: ${ERROR_GATED_CAUSE}`,
+    ]);
+    // Never connected to: the pool is asked for the routable server only.
+    expect(getSessionMock).toHaveBeenCalledTimes(1);
+    expect(getSessionMock.mock.calls[0][1]).toBe("server-autotask");
+  });
+
+  it("counts the gated server in the one WARN, so the count matches the cause lines", async () => {
+    fakeErrorGatedParams["server-ninja"] = { name: "ninja" };
+
+    await auditList();
+
+    expect(loggerWarnMock).toHaveBeenCalledExactlyOnceWith(
+      "OpenAPI bridge: audit listing for namespace ns-1 could not list 1 server(s) (ninja); calls to their tools keep the count-only args_shape",
+    );
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the cause line clear of the words the log panels count", () => {
+    expect(ERROR_GATED_CAUSE).not.toMatch(PANEL_WORDS);
+  });
+
+  it("names the separator, not the gate, for a gated server whose name cannot round-trip", async () => {
+    fakeErrorGatedParams["server-bad"] = { name: "a__b" };
+
+    await auditList();
+
+    expect(causes()).toEqual([
+      `OpenAPI bridge: audit listing for namespace ns-1 did not list server a__b: ${SEPARATOR_CAUSE}`,
+    ]);
+  });
+
+  it("logs one line per gated server when several are gated", async () => {
+    fakeErrorGatedParams["server-ninja"] = { name: "ninja" };
+    fakeErrorGatedParams["server-axcient"] = { name: "axcient" };
+
+    await auditList();
+
+    expect(causes()).toHaveLength(2);
+    expect(causes().join("\n")).toContain("did not list server ninja:");
+    expect(causes().join("\n")).toContain("did not list server axcient:");
+    expect(loggerWarnMock).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("could not list 2 server(s) (ninja, axcient)"),
+    );
+  });
+
+  it("says nothing about gating when no server is gated", async () => {
+    await auditList();
+
+    expect(causes()).toEqual([]);
+    expect(loggerWarnMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves the listing an openapi.json reader is served as it was", async () => {
+    fakeErrorGatedParams["server-ninja"] = { name: "ninja" };
+
+    const result = await createOriginalListToolsHandler()(
+      { method: "tools/list", params: {} },
+      { namespaceUuid: "ns-1", sessionId: "openapi_ns-1" },
+    );
+
+    expect(result.tools.map((t) => t.name)).toEqual(["autotask__resolve_id"]);
+    expect(loggerInfoMock).not.toHaveBeenCalled();
+    expect(loggerErrorMock).not.toHaveBeenCalled();
+    expect(loggerWarnMock).not.toHaveBeenCalled();
   });
 });

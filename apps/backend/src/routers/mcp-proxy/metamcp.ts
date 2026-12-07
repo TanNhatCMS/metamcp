@@ -5,53 +5,34 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import express from "express";
 
-import type { AuditAttributedRequest } from "@/lib/audit/audit-emitter";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
-import { resolveCallerContext } from "../../lib/metamcp/caller-context";
-import {
-  CallerContext,
-  runWithCallerContext,
-} from "../../lib/metamcp/caller-context-store";
+import { runWithCallerContext } from "../../lib/metamcp/caller-context-store";
 import { createServer } from "../../lib/metamcp/index";
+import { inspectorCaller } from "../../lib/metamcp/inspector-caller";
+import {
+  bindInspectorSession,
+  forgetInspectorSession,
+  inspectorSessionBelongsToCaller,
+} from "../../lib/metamcp/inspector-sessions";
 import {
   MCP_REQUEST_BODY_LIMIT_BYTES,
   refuseDeclaredOversize,
 } from "../../lib/metamcp/mcp-request-body-limit";
 import { mcpServerPool } from "../../lib/metamcp/mcp-server-pool";
 
+// Re-exported: the caller-binding test and any importer know it by this path.
+export { inspectorCaller };
+
 const metamcpRouter = express.Router();
 
-/**
- * The session user, as `betterAuthMcpMiddleware` leaves it on the request —
- * same shape `requireAdminMcpMiddleware` and `mcp-proxy/server.ts` read.
- */
-type SessionUser = { id?: string; role?: string };
-
-/**
- * Caller binding for tool calls driven from the Inspector (migration 0030).
- *
- * Every route here is admin-session-gated by the parent router, so the actor
- * is a better-auth user rather than a credential: there is no api-key uuid and
- * no OAuth token to record. Without this the tool calls an admin makes while
- * testing a namespace wrote fully un-attributed audit rows, which read exactly
- * like rows from a path that lost its identity plumbing.
- *
- * `auth_method` is therefore a THIRD value, `session`, and it is the
- * discriminator for this traffic — which is why no `clientName` label is
- * invented here. That column means "the resolved consumer identity"
- * (api-key name / OAuth user email) and there is no consumer on this surface.
- * `callerIp` / `requestId` still come from `auditContextMiddleware`, which is
- * mounted app-wide ahead of every router.
- */
-export function inspectorCaller(req: express.Request): CallerContext {
-  const user = (req as express.Request & { user?: SessionUser }).user;
-  return {
-    ...resolveCallerContext(req as AuditAttributedRequest),
-    authMethod: "session",
-    userId: user?.id,
-  };
-}
+// The Inspector's SDK includes response text in its error message. A fixed
+// message stays useful without serializing a query, its params or its cause.
+const PROXY_ERROR_BODY = {
+  error: "internal_server_error",
+  message: "MCP proxy request failed. Check the gateway logs for details.",
+} as const;
 
 // Auth (session) and authorization (admin-only) are applied once by the
 // parent router in `routers/mcp-proxy.ts`, so every route below is already
@@ -69,6 +50,22 @@ const metamcpServers: Map<
   }
 > = new Map(); // MetaMCP servers by sessionId
 
+/**
+ * The transport for `sessionId` when the session belongs to the signed-in
+ * user on `req` (lib/metamcp/inspector-sessions), else undefined. Every route
+ * answers undefined as an unknown session, so another user's session id, or
+ * a request with no user, gets exactly the answer an id that was never issued
+ * gets on that route.
+ */
+const ownedTransport = (
+  req: express.Request,
+  sessionId: unknown,
+): Transport | undefined =>
+  typeof sessionId === "string" &&
+  inspectorSessionBelongsToCaller(sessionId, req)
+    ? webAppTransports.get(sessionId)
+    : undefined;
+
 // Create a MetaMCP server instance
 const createMetaMcpServer = async (
   namespaceUuid: string,
@@ -83,26 +80,58 @@ const createMetaMcpServer = async (
   return { server, cleanup };
 };
 
-// Cleanup function for a specific session
-const cleanupSession = async (sessionId: string) => {
+/** The first error a namespace session's cleanup met, when one failed. */
+type CleanupFailure = { error: unknown };
+
+/**
+ * Close a namespace session's transport, its MetaMCP server instance and its
+ * pooled connections, attempting each even when an earlier one fails. Never
+ * throws; a failure is logged by a fixed label and its error class. Returns
+ * the first failure, or undefined when every phase closed, so a caller that
+ * answers a request can still report it.
+ */
+const closeSessionResources = async (
+  sessionId: string,
+  transport: Transport | undefined,
+  serverInstance: { cleanup: () => Promise<void> } | undefined,
+): Promise<CleanupFailure | undefined> => {
+  const phases: Array<[string, () => Promise<void> | undefined]> = [
+    ["transport", () => transport?.close()],
+    ["server instance", () => serverInstance?.cleanup()],
+    ["pooled connections", () => mcpServerPool.cleanupSession(sessionId)],
+  ];
+  let firstFailure: CleanupFailure | undefined;
+  for (const [phase, run] of phases) {
+    try {
+      await run();
+    } catch (error) {
+      firstFailure ??= { error };
+      logger.error(
+        `Closing the ${phase} of a namespace Inspector session failed:`,
+        describeDbError(error),
+      );
+    }
+  }
+  return firstFailure;
+};
+
+// Cleanup function for a specific session. The session is forgotten and both
+// of its map entries are detached before the first await, so no request is
+// routed to a session that is closing, and a close callback that re-enters
+// this function finds nothing left to close. Resolves to the first failure,
+// if any phase failed (see closeSessionResources); it never rejects.
+const cleanupSession = async (
+  sessionId: string,
+): Promise<CleanupFailure | undefined> => {
+  forgetInspectorSession(sessionId);
+  const transport = webAppTransports.get(sessionId);
+  webAppTransports.delete(sessionId);
+  const serverInstance = metamcpServers.get(sessionId);
+  metamcpServers.delete(sessionId);
+
   logger.info(`Cleaning up session ${sessionId}`);
 
-  // Clean up transport
-  const transport = webAppTransports.get(sessionId);
-  if (transport) {
-    webAppTransports.delete(sessionId);
-    await transport.close();
-  }
-
-  // Clean up server instance
-  const serverInstance = metamcpServers.get(sessionId);
-  if (serverInstance) {
-    metamcpServers.delete(sessionId);
-    await serverInstance.cleanup();
-  }
-
-  // Clean up session connections
-  await mcpServerPool.cleanupSession(sessionId);
+  return closeSessionResources(sessionId, transport, serverInstance);
 };
 
 metamcpRouter.get("/:uuid/mcp", async (req, res) => {
@@ -112,7 +141,8 @@ metamcpRouter.get("/:uuid/mcp", async (req, res) => {
   //   `Received GET message for MetaMCP namespace ${namespaceUuid} sessionId ${sessionId}`,
   // );
   try {
-    const transport = webAppTransports.get(
+    const transport = ownedTransport(
+      req,
       sessionId,
     ) as StreamableHTTPServerTransport;
     if (!transport) {
@@ -122,8 +152,8 @@ metamcpRouter.get("/:uuid/mcp", async (req, res) => {
       await transport.handleRequest(req, res);
     }
   } catch (error) {
-    logger.error("Error in MetaMCP /mcp route:", error);
-    res.status(500).json(error);
+    logger.error("Error in MetaMCP /mcp route:", describeDbError(error));
+    res.status(500).json(PROXY_ERROR_BODY);
   }
 });
 
@@ -166,6 +196,23 @@ metamcpRouter.post("/:uuid/mcp", refuseDeclaredOversize, async (req, res) => {
               `Created MetaMCP server instance for session ${newSessionId}`,
             );
 
+            // Registered before the maps are filled and before the SDK sends
+            // the id. A refused registration closes what was opened, and the
+            // closed transport makes the SDK answer the initialize as an
+            // unknown session instead of completing it.
+            if (
+              !bindInspectorSession(newSessionId, req, () =>
+                cleanupSession(newSessionId),
+              )
+            ) {
+              await closeSessionResources(
+                newSessionId,
+                webAppTransport,
+                mcpServerInstance,
+              );
+              return;
+            }
+
             webAppTransports.set(newSessionId, webAppTransport);
             metamcpServers.set(newSessionId, mcpServerInstance);
 
@@ -183,7 +230,10 @@ metamcpRouter.post("/:uuid/mcp", refuseDeclaredOversize, async (req, res) => {
             // route below, as it does on the single-server route
             // (./server.ts) and the public endpoint route.
           } catch (error) {
-            logger.error(`Error initializing session ${newSessionId}:`, error);
+            logger.error(
+              `Error initializing session ${newSessionId}:`,
+              describeDbError(error),
+            );
           }
         },
       });
@@ -197,15 +247,16 @@ metamcpRouter.post("/:uuid/mcp", refuseDeclaredOversize, async (req, res) => {
         ),
       );
     } catch (error) {
-      logger.error("Error in MetaMCP /mcp POST route:", error);
-      res.status(500).json(error);
+      logger.error("Error in MetaMCP /mcp POST route:", describeDbError(error));
+      res.status(500).json(PROXY_ERROR_BODY);
     }
   } else {
     // logger.info(
     //   `Received POST message for MetaMCP namespace ${namespaceUuid} sessionId ${sessionId}`,
     // );
     try {
-      const transport = webAppTransports.get(
+      const transport = ownedTransport(
+        req,
         sessionId,
       ) as StreamableHTTPServerTransport;
       if (!transport) {
@@ -216,8 +267,8 @@ metamcpRouter.post("/:uuid/mcp", refuseDeclaredOversize, async (req, res) => {
         );
       }
     } catch (error) {
-      logger.error("Error in MetaMCP /mcp route:", error);
-      res.status(500).json(error);
+      logger.error("Error in MetaMCP /mcp route:", describeDbError(error));
+      res.status(500).json(PROXY_ERROR_BODY);
     }
   }
 });
@@ -231,12 +282,24 @@ metamcpRouter.delete("/:uuid/mcp", async (req, res) => {
 
   if (sessionId) {
     try {
-      await cleanupSession(sessionId);
+      // 200 for any id, as before, so an unknown id and another user's get
+      // the same answer; only the opener's session is cleaned up. Every
+      // cleanup phase runs, and when one failed the opener still gets the 500
+      // a failed cleanup answered before the phases were made independent.
+      // The registry also holds single-server Inspector sessions. Require
+      // this router's transport so their registration cannot be removed here.
+      if (ownedTransport(req, sessionId)) {
+        const failure = await cleanupSession(sessionId);
+        if (failure) throw failure.error;
+      }
       logger.info(`MetaMCP session ${sessionId} cleaned up successfully`);
       res.status(200).end();
     } catch (error) {
-      logger.error("Error in MetaMCP /mcp DELETE route:", error);
-      res.status(500).json(error);
+      logger.error(
+        "Error in MetaMCP /mcp DELETE route:",
+        describeDbError(error),
+      );
+      res.status(500).json(PROXY_ERROR_BODY);
     }
   } else {
     res.status(400).end("Missing sessionId");
@@ -268,6 +331,16 @@ metamcpRouter.get("/:uuid/sse", async (req, res) => {
     );
     logger.info(`Created MetaMCP server instance for session ${sessionId}`);
 
+    // Registered before the maps are filled and before connect() starts the
+    // transport, which sends the endpoint event that carries the id.
+    if (
+      !bindInspectorSession(sessionId, req, () => cleanupSession(sessionId))
+    ) {
+      await closeSessionResources(sessionId, undefined, mcpServerInstance);
+      res.status(500).json(PROXY_ERROR_BODY);
+      return;
+    }
+
     webAppTransports.set(sessionId, webAppTransport);
     metamcpServers.set(sessionId, mcpServerInstance);
 
@@ -279,8 +352,8 @@ metamcpRouter.get("/:uuid/sse", async (req, res) => {
 
     await mcpServerInstance.server.connect(webAppTransport);
   } catch (error) {
-    logger.error("Error in MetaMCP /sse route:", error);
-    res.status(500).json(error);
+    logger.error("Error in MetaMCP /sse route:", describeDbError(error));
+    res.status(500).json(PROXY_ERROR_BODY);
   }
 });
 
@@ -292,9 +365,7 @@ metamcpRouter.post("/:uuid/message", async (req, res) => {
     //   `Received POST message for MetaMCP namespace ${namespaceUuid} sessionId ${sessionId}`,
     // );
 
-    const transport = webAppTransports.get(
-      sessionId as string,
-    ) as SSEServerTransport;
+    const transport = ownedTransport(req, sessionId) as SSEServerTransport;
     if (!transport) {
       res.status(404).end("Session not found");
       return;
@@ -303,8 +374,8 @@ metamcpRouter.post("/:uuid/message", async (req, res) => {
       transport.handlePostMessage(req, res),
     );
   } catch (error) {
-    logger.error("Error in MetaMCP /message route:", error);
-    res.status(500).json(error);
+    logger.error("Error in MetaMCP /message route:", describeDbError(error));
+    res.status(500).json(PROXY_ERROR_BODY);
   }
 });
 

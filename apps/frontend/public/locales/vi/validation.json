@@ -75,6 +75,7 @@
   },
   "apiKeyAdminPlane": {
     "noScope": "Key admin-plane (control-plane) không có phạm vi endpoint, hãy bỏ chọn endpoint và lựa chọn tất cả endpoint",
-    "noActsAs": "Key admin-plane (control-plane) không mang danh tính acts-as, hãy bỏ chọn người dùng acts-as"
+    "noActsAs": "Key admin-plane (control-plane) không mang danh tính acts-as, hãy bỏ chọn người dùng acts-as",
+    "scopeNeedsAdminPlane": "Phạm vi admin-plane chỉ áp dụng cho key admin-plane, hãy bật tùy chọn admin-plane trước"
   }
 }

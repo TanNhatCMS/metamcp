@@ -52,8 +52,41 @@ export interface CallerContext {
   userId?: string;
   /** An admin key's acts-as target (`api_keys.acts_as_user_id`), when bound. */
   actsAsUserId?: string;
+  /**
+   * The OAuth client the presented access token was issued to
+   * (`oauth_access_tokens.client_id`), for an OAuth caller. With the auth
+   * method and the key uuid it says WHICH credential called, which the
+   * verified caller header sends to named backends (`verified-caller.ts`).
+   * Not a `tool_call_audit` column.
+   */
+  oauthClientId?: string;
+  /**
+   * The refresh-token family of the presented OAuth access token
+   * (`oauth_access_tokens.family_id`), constant across the refreshes of one
+   * connection and different for each new one. Read only to tell two
+   * connections of one URL-identified client apart in the verified caller
+   * credential (`verified-caller.ts`); not a `tool_call_audit` column.
+   */
+  oauthTokenFamilyId?: string;
+  /**
+   * The account email of the effective user (`actsAsUserId ?? userId`), read
+   * for THIS request through a short-lived cache, or undefined when it could
+   * not be read. Never another account's email and never a display label: it
+   * is set only when the lookup answered for that same user id
+   * (`callerBinding` in `caller-context.ts`). Sent to named backends as
+   * descriptive data; not a `tool_call_audit` column.
+   */
+  email?: string;
   callerIp?: string;
   requestId?: string;
+  /**
+   * The inbound `X-MCP-Actor` value, normalized (`asserted-actor.ts`). The
+   * caller ASSERTS it and nothing verifies it: it is forwarded to the backend
+   * on this request's pooled calls for the backend's own audit rows and is
+   * never an identity. Not a `tool_call_audit` column; the auditing
+   * middleware maps its columns explicitly and does not read it.
+   */
+  assertedActor?: string;
 }
 
 const storage = new AsyncLocalStorage<CallerContext>();
@@ -61,11 +94,15 @@ const storage = new AsyncLocalStorage<CallerContext>();
 /**
  * Run `fn` with `caller` as the request-scoped binding.
  *
- * An undefined caller runs OUTSIDE any store rather than entering an empty
- * one. That difference matters to `getCallerContext`'s reader: "no store" and
- * "a store that happens to be blank" must stay distinguishable, because the
- * first is a path that was never wired and the second is a request that
- * genuinely resolved no identity.
+ * An undefined caller enters no store at all rather than an empty one: `fn`
+ * runs in the AMBIENT store, so a binding a caller already holds stays
+ * visible to it. That is not "outside every context"; it reads as "no store"
+ * only because every caller today runs this in a request handler, where no
+ * binding of this store is ambient. Not entering an empty store matters to
+ * `getCallerContext`'s reader: "no store" and "a store that happens to be
+ * blank" must stay distinguishable, because the first is a path that was
+ * never wired and the second is a request that genuinely resolved no
+ * identity.
  */
 export function runWithCallerContext<T>(
   caller: CallerContext | undefined,

@@ -8,9 +8,13 @@
  *  - reflected-XSS hardening on /m365/callback (the `error` branch is
  *    reachable PRE-AUTH; every dynamic value must be HTML-escaped and
  *    every HTML response must carry the no-script CSP)
- *  - state is single-use and TTL-bound
- *  - the callback must land on the SAME signed-in user that started
- *    the flow (anti account-grafting)
+ *  - state is single-use and TTL-bound, one pending entry per user, and the
+ *    store has a total cap
+ *  - the callback must land on the SAME gateway session that started the flow
+ *    (anti account-grafting; a fresh sign-in is a different session)
+ *  - the callback's provider-error branch logs a fixed event and an
+ *    allowlisted code, never the requester's text
+ *  - `/m365/disconnect` answers only the gateway's own origin
  *  - stored refresh tokens are envelopes, never plaintext
  */
 import type { Server } from "node:http";
@@ -18,6 +22,7 @@ import type { Server } from "node:http";
 import express from "express";
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -26,16 +31,53 @@ import {
   vi,
 } from "vitest";
 
+const { loggerMock } = vi.hoisted(() => ({
+  loggerMock: {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  },
+}));
+vi.mock("@/utils/logger", () => ({ default: loggerMock }));
 vi.mock("@/auth", () => ({
   auth: { api: { getSession: vi.fn() } },
 }));
-vi.mock("@/db/repositories/m365-tokens.repo", () => ({
-  m365TokensRepository: {
-    findByUserId: vi.fn(async () => undefined),
-    upsertEnrollment: vi.fn(async () => ({})),
+// `enrollUnderLocks` runs the write in a locked transaction with the session
+// re-checked there (pinned against a real Postgres in
+// m365.enrollment.integration.test.ts). This stand-in keeps its contract:
+// read the stored row (a failed read is reported, not thrown), let `build`
+// decide what to write, then write it; `locksRefuse` makes it answer as the
+// real one does when the session ended or the account was disabled.
+const { locksRefuse } = vi.hoisted(() => ({ locksRefuse: { value: false } }));
+vi.mock("@/db/repositories/m365-tokens.repo", () => {
+  const repo = {
+    findByUserId: vi.fn(
+      async (_userId?: string): Promise<unknown> => undefined,
+    ),
+    upsertEnrollment: vi.fn(async (_input?: unknown): Promise<unknown> => ({})),
     deleteByUserId: vi.fn(async () => true),
-  },
-}));
+    enrollUnderLocks: vi.fn(
+      async (
+        userId: string,
+        _sessionId: string,
+        build: (stored: unknown) => unknown,
+      ) => {
+        if (locksRefuse.value) return { status: "refused" };
+        let stored: unknown;
+        try {
+          stored = { failed: false, row: await repo.findByUserId(userId) };
+        } catch (error) {
+          stored = { failed: true, error };
+        }
+        const input = build(stored);
+        if (!input) return { status: "stopped" };
+        return { status: "enrolled", row: await repo.upsertEnrollment(input) };
+      },
+    ),
+  };
+  return { m365TokensRepository: repo };
+});
 vi.mock("@/db/repositories/users.repo", () => ({
   usersRepository: { isDisabled: vi.fn(async () => false) },
 }));
@@ -44,8 +86,12 @@ import { auth } from "@/auth";
 import { m365TokensRepository } from "@/db/repositories/m365-tokens.repo";
 import { usersRepository } from "@/db/repositories/users.repo";
 
-import { decryptRefreshToken } from "../lib/m365/crypto";
-import m365Router, { escapeHtml } from "./m365";
+import { decryptRefreshToken, encryptRefreshToken } from "../lib/m365/crypto";
+import m365Router, {
+  __resetPendingEnrollmentsForTesting,
+  escapeHtml,
+  MAX_PENDING_ENROLLMENTS,
+} from "./m365";
 
 // A stable 32-byte KEK for the whole suite.
 const KEK_B64 = Buffer.alloc(32, 7).toString("base64");
@@ -57,7 +103,9 @@ const repoMock = m365TokensRepository as unknown as {
   findByUserId: ReturnType<typeof vi.fn>;
   upsertEnrollment: ReturnType<typeof vi.fn>;
   deleteByUserId: ReturnType<typeof vi.fn>;
+  enrollUnderLocks: ReturnType<typeof vi.fn>;
 };
+const GATEWAY_ORIGIN = "https://mcp.example.com";
 const isDisabledMock = usersRepository.isDisabled as unknown as ReturnType<
   typeof vi.fn
 >;
@@ -106,6 +154,12 @@ beforeEach(() => {
   vi.stubEnv("M365_TOKEN_KEK", KEK_B64);
   vi.stubEnv("APP_URL", "https://mcp.example.com");
   getSessionMock.mockReset();
+  __resetPendingEnrollmentsForTesting();
+  locksRefuse.value = false;
+  repoMock.enrollUnderLocks.mockClear();
+  loggerMock.warn.mockClear();
+  loggerMock.info.mockClear();
+  loggerMock.error.mockClear();
   // Default: the signed-in account is live. Tests that care set their own
   // answer, so a disabled-enforcement test that forgot to arm the mock fails
   // OPEN and its own assertion catches it.
@@ -116,8 +170,15 @@ beforeEach(() => {
   entraExchange = vi.fn();
 });
 
-function signInAs(userId: string, email = "admin@example.com") {
-  getSessionMock.mockResolvedValue({ user: { id: userId, email } });
+function signInAs(
+  userId: string,
+  email = "admin@example.com",
+  sessionId = `session-of-${userId}`,
+) {
+  getSessionMock.mockResolvedValue({
+    user: { id: userId, email },
+    session: { id: sessionId },
+  });
 }
 function signedOut() {
   getSessionMock.mockResolvedValue(null);
@@ -343,6 +404,154 @@ describe("GET /m365/callback — happy path custody", () => {
   });
 });
 
+/**
+ * Which envelope version an enrollment writes. The stored value is bound to the
+ * ENROLLING user (v2) only when the operator turned binding on; with the flag
+ * unset a re-enrollment must never lower a row that is already bound, because an
+ * image rollback after binding is what forces every user to re-enroll. Oracle:
+ * the operator rule that only an explicit `1` lowers a row, plus NIST SP 800-38D
+ * 5.2.2 (a v2 envelope authenticates its context) for the "decrypts under this
+ * user, not another" checks. The bound context is inlined on purpose.
+ */
+describe("GET /m365/callback envelope version", () => {
+  const KEK = Buffer.alloc(32, 7);
+  const ctxFor = (userId: string) => `m365-refresh-token:${userId}`;
+
+  async function enroll(): Promise<string> {
+    signInAs("user-1");
+    const state = await startEnrollment();
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+    const response = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+    );
+    expect(response.status).toBe(200);
+    return repoMock.upsertEnrollment.mock.calls[0][0].rt_ciphertext as string;
+  }
+
+  function existingRow(version: "v1" | "v2") {
+    return {
+      user_id: "user-1",
+      entra_oid: "oid-abc",
+      rt_ciphertext: encryptRefreshToken(
+        "old-rt",
+        KEK,
+        "k1",
+        version === "v2" ? ctxFor("user-1") : undefined,
+      ),
+    };
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "");
+    vi.stubEnv("M365_ENVELOPE_STRICT", "");
+  });
+  afterEach(() => {
+    // Do not leak a policy flag into the describes that follow.
+    vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "");
+    vi.stubEnv("M365_ENVELOPE_STRICT", "");
+  });
+
+  it("with the write version 2 stores a v2 envelope that opens under this user and not another", async () => {
+    vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "2");
+    const stored = await enroll();
+
+    expect(stored.startsWith("v2.")).toBe(true);
+    expect(decryptRefreshToken(stored, KEK, ctxFor("user-1"))).toBe(
+      "entra-rt-plaintext",
+    );
+    expect(() => decryptRefreshToken(stored, KEK, ctxFor("user-2"))).toThrow();
+  });
+
+  it("with the flag unset, re-enrolling over an existing v2 row stays v2", async () => {
+    repoMock.findByUserId.mockResolvedValue(existingRow("v2"));
+    const stored = await enroll();
+
+    expect(stored.startsWith("v2.")).toBe(true);
+    expect(decryptRefreshToken(stored, KEK, ctxFor("user-1"))).toBe(
+      "entra-rt-plaintext",
+    );
+  });
+
+  it("with the flag unset, a first enrollment or a v1 row stays v1", async () => {
+    expect((await enroll()).startsWith("v1.")).toBe(true);
+    repoMock.upsertEnrollment.mockClear();
+    repoMock.findByUserId.mockResolvedValue(existingRow("v1"));
+    expect((await enroll()).startsWith("v1.")).toBe(true);
+  });
+
+  it("an explicit write version of 1 stores v1 even over a v2 row", async () => {
+    vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "1");
+    repoMock.findByUserId.mockResolvedValue(existingRow("v2"));
+    expect((await enroll()).startsWith("v1.")).toBe(true);
+  });
+
+  it("an unrecognised write version never lowers a bound row", async () => {
+    vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "bogus-router-flag");
+    repoMock.findByUserId.mockResolvedValue(existingRow("v2"));
+    expect((await enroll()).startsWith("v2.")).toBe(true);
+  });
+
+  it("strict stores v2 whatever the row held", async () => {
+    vi.stubEnv("M365_ENVELOPE_STRICT", "1");
+    repoMock.findByUserId.mockResolvedValue(existingRow("v1"));
+    expect((await enroll()).startsWith("v2.")).toBe(true);
+  });
+
+  it.each(["1", "yes"])(
+    "strict=%s with write version 1 replaces a planted v1 token with the fresh enrollment, bound as v2",
+    async (strict) => {
+      vi.stubEnv("M365_ENVELOPE_STRICT", strict);
+      vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "1");
+      repoMock.findByUserId.mockResolvedValue({
+        ...existingRow("v1"),
+        rt_ciphertext: encryptRefreshToken("foreign-rt", KEK, "k1"),
+      });
+
+      const stored = await enroll();
+
+      expect(stored.startsWith("v2.")).toBe(true);
+      expect(decryptRefreshToken(stored, KEK, ctxFor("user-1"))).toBe(
+        "entra-rt-plaintext",
+      );
+      expect(() =>
+        decryptRefreshToken(stored, KEK, ctxFor("user-2")),
+      ).toThrow();
+    },
+  );
+
+  it("a failed row lookup still enrolls, following the policy alone", async () => {
+    vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", "2");
+    repoMock.findByUserId.mockRejectedValue(new Error("pg down"));
+    expect((await enroll()).startsWith("v2.")).toBe(true);
+  });
+
+  it.each(["", "unrecognised-version"])(
+    "does not overwrite an unknown row version after a failed lookup in keep mode (%j)",
+    async (writeVersion) => {
+      vi.stubEnv("M365_ENVELOPE_WRITE_VERSION", writeVersion);
+      signInAs("user-1");
+      const state = await startEnrollment();
+      entraExchange.mockResolvedValue(
+        new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+      );
+      // A failed read does not establish that there is no bound row. Defaulting
+      // it to v1 would turn a transient read failure into an implicit rollback.
+      repoMock.findByUserId.mockRejectedValue(
+        new Error("read connection lost"),
+      );
+
+      const response = await realFetch(
+        `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+      );
+
+      expect(response.status).toBe(500);
+      expect(repoMock.upsertEnrollment).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("status + disconnect", () => {
   it("gates both behind a session", async () => {
     signedOut();
@@ -350,6 +559,7 @@ describe("status + disconnect", () => {
     expect(status.status).toBe(401);
     const disconnect = await realFetch(`${baseUrl}/m365/disconnect`, {
       method: "POST",
+      headers: { Origin: GATEWAY_ORIGIN },
     });
     expect(disconnect.status).toBe(401);
   });
@@ -358,6 +568,7 @@ describe("status + disconnect", () => {
     signInAs("user-1");
     const response = await realFetch(`${baseUrl}/m365/disconnect`, {
       method: "POST",
+      headers: { Origin: GATEWAY_ORIGIN },
     });
     expect(response.status).toBe(200);
     const body = (await response.json()) as { disconnected?: boolean };
@@ -396,6 +607,7 @@ describe("users.disabled — the whole broker closes for a locked-out account", 
   it("/disconnect answers 401 and touches no grant", async () => {
     const response = await realFetch(`${baseUrl}/m365/disconnect`, {
       method: "POST",
+      headers: { Origin: GATEWAY_ORIGIN },
     });
     expect(response.status).toBe(401);
     expect(repoMock.deleteByUserId).not.toHaveBeenCalled();
@@ -440,8 +652,12 @@ describe("users.disabled — the whole broker closes for a locked-out account", 
 
     expect((await realFetch(`${baseUrl}/m365/status`)).status).toBe(200);
     expect(
-      (await realFetch(`${baseUrl}/m365/disconnect`, { method: "POST" }))
-        .status,
+      (
+        await realFetch(`${baseUrl}/m365/disconnect`, {
+          method: "POST",
+          headers: { Origin: GATEWAY_ORIGIN },
+        })
+      ).status,
     ).toBe(200);
     const enroll = await realFetch(`${baseUrl}/m365/enroll`, {
       redirect: "manual",
@@ -450,5 +666,282 @@ describe("users.disabled — the whole broker closes for a locked-out account", 
     expect(enroll.headers.get("location")).toContain(
       "login.microsoftonline.com",
     );
+  });
+});
+
+/**
+ * The enrollment state is bound to the gateway SESSION that began the flow,
+ * not only to the user. A revoke deletes the user's sessions and a fresh
+ * sign-in makes a new one, so a state begun before the revoke must not
+ * complete after it. The session is checked before the code exchange here, and
+ * again under the locks after it (the real transaction is in
+ * m365.enrollment.integration.test.ts).
+ */
+describe("GET /m365/callback — bound to the session that began the flow", () => {
+  it("refuses the same user on a DIFFERENT session before any exchange", async () => {
+    signInAs("user-1", "admin@example.com", "session-before-revoke");
+    const state = await startEnrollment();
+    // Revoke, then sign in again: same user, new session.
+    signInAs("user-1", "admin@example.com", "session-after-revoke");
+
+    const response = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+    );
+
+    expect(response.status).toBe(403);
+    expect(entraExchange).not.toHaveBeenCalled();
+    expect(repoMock.enrollUnderLocks).not.toHaveBeenCalled();
+    expect(repoMock.upsertEnrollment).not.toHaveBeenCalled();
+  });
+
+  it("completes on the same session", async () => {
+    signInAs("user-1", "admin@example.com", "session-a");
+    const state = await startEnrollment();
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+
+    const response = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+    );
+
+    expect(response.status).toBe(200);
+    // The write was handed the session the flow began under.
+    expect(repoMock.enrollUnderLocks.mock.calls[0].slice(0, 2)).toEqual([
+      "user-1",
+      "session-a",
+    ]);
+  });
+
+  it("treats a session answer with no session id as signed out", async () => {
+    getSessionMock.mockResolvedValue({
+      user: { id: "user-1", email: "admin@example.com" },
+    });
+    const response = await realFetch(`${baseUrl}/m365/enroll`, {
+      redirect: "manual",
+    });
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toContain("/login");
+  });
+
+  it("writes nothing and says the session ended when the locked re-check refuses", async () => {
+    signInAs("user-1");
+    const state = await startEnrollment();
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+    // A revoke, disable or delete landed during the exchange.
+    locksRefuse.value = true;
+
+    const response = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+    );
+
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("session ended");
+    expect(repoMock.upsertEnrollment).not.toHaveBeenCalled();
+  });
+});
+
+describe("enrollment state store", () => {
+  it("keeps one pending entry per user: starting again kills the earlier link", async () => {
+    signInAs("user-1");
+    const first = await startEnrollment();
+    const second = await startEnrollment();
+    expect(second).not.toBe(first);
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+
+    const stale = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(first)}`,
+    );
+    expect(stale.status).toBe(400);
+    expect(entraExchange).not.toHaveBeenCalled();
+
+    const live = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(second)}`,
+    );
+    expect(live.status).toBe(200);
+  });
+
+  it("does not let one user's restart touch another user's pending entry", async () => {
+    signInAs("user-1");
+    const first = await startEnrollment();
+    signInAs("user-2");
+    await startEnrollment();
+    signInAs("user-1");
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+    const response = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(first)}`,
+    );
+    expect(response.status).toBe(200);
+  });
+
+  it("refuses a new start once the store is full, without evicting anyone", async () => {
+    signInAs("user-first");
+    const firstState = await startEnrollment();
+    for (let i = 1; i < MAX_PENDING_ENROLLMENTS; i++) {
+      signInAs(`user-fill-${i}`);
+      await startEnrollment();
+    }
+
+    signInAs("user-late");
+    const refused = await realFetch(`${baseUrl}/m365/enroll`, {
+      redirect: "manual",
+    });
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("location")).toBeNull();
+
+    // A user who already holds an entry can restart: the old one is replaced
+    // first, so the count does not grow.
+    signInAs("user-fill-1");
+    const restart = await realFetch(`${baseUrl}/m365/enroll`, {
+      redirect: "manual",
+    });
+    expect(restart.status).toBe(302);
+
+    // And nobody was evicted to make room.
+    signInAs("user-first");
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+    const survivor = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(firstState)}`,
+    );
+    expect(survivor.status).toBe(200);
+  });
+
+  it("expires an entry after the TTL, and an expired entry frees its slot", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      signInAs("user-1");
+      const state = await startEnrollment();
+      vi.setSystemTime(Date.now() + 10 * 60 * 1000 + 1000);
+      const response = await realFetch(
+        `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+      );
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("expired or was already used");
+      expect(entraExchange).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects a repeated or non-string state or code without a lookup", async () => {
+    signInAs("user-1");
+    const state = await startEnrollment();
+    const repeated = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}&state=other`,
+    );
+    expect(repeated.status).toBe(400);
+    const arrayCode = await realFetch(
+      `${baseUrl}/m365/callback?code=a&code=b&state=${encodeURIComponent(state)}`,
+    );
+    expect(arrayCode.status).toBe(400);
+    // Neither request consumed the real entry.
+    entraExchange.mockResolvedValue(
+      new Response(JSON.stringify(goodExchangeBody()), { status: 200 }),
+    );
+    const real = await realFetch(
+      `${baseUrl}/m365/callback?code=c&state=${encodeURIComponent(state)}`,
+    );
+    expect(real.status).toBe(200);
+  });
+});
+
+describe("GET /m365/callback — provider error branch logging", () => {
+  const loggedLines = () =>
+    [
+      ...loggerMock.warn.mock.calls,
+      ...loggerMock.info.mock.calls,
+      ...loggerMock.error.mock.calls,
+    ]
+      .map((args) => args.map(String).join(" "))
+      .join("\n");
+
+  it("logs a fixed event and the code, and none of the requester's text", async () => {
+    signedOut();
+    const hostileDescription =
+      'AADSTS65001 x\n{"event":"m365_enroll","outcome":"connected","user_id":"forged"}';
+    const response = await realFetch(
+      `${baseUrl}/m365/callback?error=access_denied&error_description=${encodeURIComponent(hostileDescription)}`,
+    );
+    expect(response.status).toBe(400);
+
+    const logged = loggedLines();
+    expect(logged).toContain('"event":"m365_callback_provider_error"');
+    expect(logged).toContain('"error":"access_denied"');
+    expect(logged).not.toContain("AADSTS65001");
+    expect(logged).not.toContain("forged");
+  });
+
+  it("logs an unrecognised or non-string code as `other`, never as sent", async () => {
+    signedOut();
+    const hostile = 'x\n{"event":"m365_enroll","user_id":"forged"}';
+    await realFetch(
+      `${baseUrl}/m365/callback?error=${encodeURIComponent(hostile)}`,
+    );
+    await realFetch(`${baseUrl}/m365/callback?error=a&error=b`);
+
+    const logged = loggedLines();
+    expect(logged).toContain('"error":"other"');
+    expect(logged).not.toContain("forged");
+    expect(logged).not.toContain('"error":"a');
+  });
+});
+
+describe("POST /m365/disconnect — the gateway's own origin only", () => {
+  const disconnect = (headers: Record<string, string>) =>
+    realFetch(`${baseUrl}/m365/disconnect`, { method: "POST", headers });
+
+  it.each([
+    ["no Origin header", {}],
+    ["a null origin", { Origin: "null" }],
+    ["another origin", { Origin: "https://evil.example.net" }],
+    ["a lookalike host", { Origin: "https://mcp.example.com.evil.test" }],
+    ["the same host on another scheme", { Origin: "http://mcp.example.com" }],
+    [
+      "the same host on another port",
+      { Origin: "https://mcp.example.com:8443" },
+    ],
+    ["an unparseable origin", { Origin: "not a url" }],
+  ])(
+    "refuses a signed-in request with %s and deletes nothing",
+    async (_l, headers) => {
+      signInAs("user-1");
+      const response = await disconnect(headers);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "origin_not_allowed" });
+      expect(repoMock.deleteByUserId).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts the gateway's origin, whether or not APP_URL carries a path or slash", async () => {
+    signInAs("user-1");
+    expect((await disconnect({ Origin: GATEWAY_ORIGIN })).status).toBe(200);
+    vi.stubEnv("APP_URL", "https://mcp.example.com/");
+    expect((await disconnect({ Origin: GATEWAY_ORIGIN })).status).toBe(200);
+    expect(repoMock.deleteByUserId).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses everything when APP_URL is unset or not a URL", async () => {
+    signInAs("user-1");
+    vi.stubEnv("APP_URL", "");
+    expect((await disconnect({ Origin: GATEWAY_ORIGIN })).status).toBe(403);
+    vi.stubEnv("APP_URL", "not a url");
+    expect((await disconnect({ Origin: GATEWAY_ORIGIN })).status).toBe(403);
+    expect(repoMock.deleteByUserId).not.toHaveBeenCalled();
+  });
+
+  it("answers a signed-out caller 401 whatever the origin", async () => {
+    signedOut();
+    expect((await disconnect({})).status).toBe(401);
+    expect(
+      (await disconnect({ Origin: "https://evil.example.net" })).status,
+    ).toBe(401);
   });
 });

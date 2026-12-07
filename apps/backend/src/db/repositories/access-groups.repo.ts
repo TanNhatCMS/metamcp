@@ -8,6 +8,7 @@ import {
   endpointsTable,
   usersTable,
 } from "../schema";
+import type { DbExecutor, DbTransaction } from "./db-executor";
 
 /**
  * Named access groups and the grants they carry (migration 0033).
@@ -29,6 +30,11 @@ export class AccessGroupsRepository {
    * know WHICH group admitted them, and an endpoint mapped to several groups a
    * user belongs to must not drag a row per group back to compute `true`.
    *
+   * `executor` is the caller's transaction when it holds one: the agent mint
+   * asks the same question about the key's owner inside its own transaction,
+   * against the committed grants that transaction sees, rather than through the
+   * request cache. Omitted, the pool is used (the request-time gate).
+   *
    * Both indexes added by 0033 are used here — `access_group_members_user_id_idx`
    * for the filter and `access_group_endpoints_endpoint_uuid_idx` for the join
    * side. Neither composite primary key can serve this shape, because both have
@@ -37,8 +43,9 @@ export class AccessGroupsRepository {
   async hasEndpointGrant(
     userId: string,
     endpointUuid: string,
+    executor?: DbExecutor,
   ): Promise<boolean> {
-    const [row] = await db
+    const [row] = await (executor ?? db)
       .select({ group_uuid: accessGroupMembersTable.group_uuid })
       .from(accessGroupMembersTable)
       .innerJoin(
@@ -165,11 +172,9 @@ export class AccessGroupsRepository {
           name: endpointsTable.name,
           restricted: endpointsTable.restricted,
           // The auth toggles decide whether `restricted` gates anybody: the
-          // gate is OAuth-only, so it is inert with `enable_oauth` off and
-          // partial when API keys are also accepted AND unscoped keys still
-          // pass. `require_scoped_api_key` closes that API-key bypass (the
-          // pairing forces it on with `restricted`), so the badge needs it to
-          // tell a scoped-only endpoint from a wide-open one.
+          // gate applies to OAuth sign-ins and to API keys by their owner, so
+          // it is inert only when both `enable_oauth` and
+          // `enable_api_key_auth` are off.
           enable_oauth: endpointsTable.enable_oauth,
           enable_api_key_auth: endpointsTable.enable_api_key_auth,
           require_scoped_api_key: endpointsTable.require_scoped_api_key,
@@ -224,8 +229,15 @@ export class AccessGroupsRepository {
     }));
   }
 
-  async create(input: { name: string; description?: string | null }) {
-    const [created] = await db
+  // Every write below takes the caller's transaction when it holds one: a
+  // request authenticated by an admin-plane key records its audit row in the
+  // same transaction as the change (lib/audit/admin-write), so a change whose
+  // audit row cannot be written does not happen. Omitted, the pool is used.
+  async create(
+    input: { name: string; description?: string | null },
+    executor?: DbExecutor,
+  ) {
+    const [created] = await (executor ?? db)
       .insert(accessGroupsTable)
       .values({ name: input.name, description: input.description ?? null })
       .returning();
@@ -234,23 +246,81 @@ export class AccessGroupsRepository {
     return created;
   }
 
-  async update(input: {
-    uuid: string;
-    name: string;
-    description?: string | null;
-  }) {
-    const [updated] = await db
-      .update(accessGroupsTable)
-      .set({ name: input.name, description: input.description ?? null })
-      .where(eq(accessGroupsTable.uuid, input.uuid))
-      .returning();
-
-    return updated;
+  async update(
+    input: {
+      uuid: string;
+      name: string;
+      description?: string | null;
+    },
+    executor?: DbExecutor,
+  ) {
+    return (await this.updateReportingPrevious(input, executor))?.group;
   }
 
-  /** Returns the deleted row, or undefined when nothing matched. */
-  async deleteByUuid(uuid: string) {
-    const [deleted] = await db
+  /**
+   * Update a group and report the row as it was, read FOR UPDATE in the same
+   * transaction (a savepoint of the caller's when it holds one), so an audit
+   * row can carry the before-state of exactly the write it describes.
+   */
+  async updateReportingPrevious(
+    input: {
+      uuid: string;
+      name: string;
+      description?: string | null;
+    },
+    executor?: DbExecutor,
+  ) {
+    return await (executor ?? db).transaction(async (tx) => {
+      const [previous] = await tx
+        .select()
+        .from(accessGroupsTable)
+        .where(eq(accessGroupsTable.uuid, input.uuid))
+        .for("update");
+      if (!previous) return undefined;
+      const [group] = await tx
+        .update(accessGroupsTable)
+        .set({ name: input.name, description: input.description ?? null })
+        .where(eq(accessGroupsTable.uuid, input.uuid))
+        .returning();
+      return group ? { group, previous } : undefined;
+    });
+  }
+
+  /**
+   * Lock one group's row FOR UPDATE and count what a delete would cascade to:
+   * its members and its endpoint mappings. A member or mapping insert checks
+   * its foreign key against the group row, which waits on this lock, so the
+   * counts cannot grow before the caller's transaction ends. Returns null
+   * when no such group exists.
+   */
+  async lockGroupContents(
+    tx: DbTransaction,
+    uuid: string,
+  ): Promise<{ members: number; mappings: number } | null> {
+    const [group] = await tx
+      .select({ uuid: accessGroupsTable.uuid })
+      .from(accessGroupsTable)
+      .where(eq(accessGroupsTable.uuid, uuid))
+      .for("update");
+    if (!group) return null;
+    const [members] = await tx
+      .select({ value: count() })
+      .from(accessGroupMembersTable)
+      .where(eq(accessGroupMembersTable.group_uuid, uuid));
+    const [mappings] = await tx
+      .select({ value: count() })
+      .from(accessGroupEndpointsTable)
+      .where(eq(accessGroupEndpointsTable.group_uuid, uuid));
+    return { members: members?.value ?? 0, mappings: mappings?.value ?? 0 };
+  }
+
+  /**
+   * Returns the deleted row, or undefined when nothing matched. The foreign
+   * keys cascade to every membership and mapping the group held, inside the same
+   * statement and so inside the caller's transaction when it passes one.
+   */
+  async deleteByUuid(uuid: string, executor?: DbExecutor) {
+    const [deleted] = await (executor ?? db)
       .delete(accessGroupsTable)
       .where(eq(accessGroupsTable.uuid, uuid))
       .returning();
@@ -267,8 +337,12 @@ export class AccessGroupsRepository {
    * `added` distinguishes the two so the audit row is not written for a
    * no-op — see the impl.
    */
-  async addMember(groupUuid: string, userId: string): Promise<boolean> {
-    const inserted = await db
+  async addMember(
+    groupUuid: string,
+    userId: string,
+    executor?: DbExecutor,
+  ): Promise<boolean> {
+    const inserted = await (executor ?? db)
       .insert(accessGroupMembersTable)
       .values({ group_uuid: groupUuid, user_id: userId })
       .onConflictDoNothing()
@@ -277,8 +351,12 @@ export class AccessGroupsRepository {
     return inserted.length > 0;
   }
 
-  async removeMember(groupUuid: string, userId: string): Promise<boolean> {
-    const deleted = await db
+  async removeMember(
+    groupUuid: string,
+    userId: string,
+    executor?: DbExecutor,
+  ): Promise<boolean> {
+    const deleted = await (executor ?? db)
       .delete(accessGroupMembersTable)
       .where(
         and(
@@ -291,8 +369,12 @@ export class AccessGroupsRepository {
     return deleted.length > 0;
   }
 
-  async addEndpoint(groupUuid: string, endpointUuid: string): Promise<boolean> {
-    const inserted = await db
+  async addEndpoint(
+    groupUuid: string,
+    endpointUuid: string,
+    executor?: DbExecutor,
+  ): Promise<boolean> {
+    const inserted = await (executor ?? db)
       .insert(accessGroupEndpointsTable)
       .values({ group_uuid: groupUuid, endpoint_uuid: endpointUuid })
       .onConflictDoNothing()
@@ -304,8 +386,9 @@ export class AccessGroupsRepository {
   async removeEndpoint(
     groupUuid: string,
     endpointUuid: string,
+    executor?: DbExecutor,
   ): Promise<boolean> {
-    const deleted = await db
+    const deleted = await (executor ?? db)
       .delete(accessGroupEndpointsTable)
       .where(
         and(
@@ -316,46 +399,6 @@ export class AccessGroupsRepository {
       .returning({ endpoint_uuid: accessGroupEndpointsTable.endpoint_uuid });
 
     return deleted.length > 0;
-  }
-
-  /**
-   * Flip one endpoint's `restricted` gate.
-   *
-   * Its own statement rather than a field on `endpointsRepository.update`,
-   * because that method rewrites the whole row from an `EndpointUpdateInput`
-   * and is driven by the endpoint edit form. Turning an endpoint's
-   * authorization gate on has to be a deliberate act with its own audit event,
-   * not a value that can ride along in a rename.
-   *
-   * Returns the new row so the caller can emit the change and report the miss
-   * when no endpoint matched.
-   *
-   * Turning restriction ON also forces `require_scoped_api_key` ON in the same
-   * statement, pairing the API-key plane with the OAuth gate: a restricted
-   * endpoint must not keep admitting unscoped gateway-wide keys, or it is
-   * confined on one plane and open on the other. This is the primary path an
-   * operator uses to restrict a live endpoint, so the pairing has to hold here
-   * and not only on create/update. Turning restriction OFF leaves
-   * require_scoped_api_key as it was: keeping the more restrictive setting is
-   * safe, and the operator clears it deliberately if they want to.
-   */
-  async setEndpointRestricted(endpointUuid: string, restricted: boolean) {
-    const [updated] = await db
-      .update(endpointsTable)
-      .set(
-        restricted
-          ? { restricted, require_scoped_api_key: true, updated_at: new Date() }
-          : { restricted, updated_at: new Date() },
-      )
-      .where(eq(endpointsTable.uuid, endpointUuid))
-      .returning({
-        uuid: endpointsTable.uuid,
-        name: endpointsTable.name,
-        restricted: endpointsTable.restricted,
-        require_scoped_api_key: endpointsTable.require_scoped_api_key,
-      });
-
-    return updated;
   }
 }
 

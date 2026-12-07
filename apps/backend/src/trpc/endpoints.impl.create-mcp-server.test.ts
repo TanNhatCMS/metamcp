@@ -50,10 +50,56 @@ vi.mock("../db/serializers", () => ({
 const { emitAdminEventMock } = vi.hoisted(() => ({
   emitAdminEventMock: vi.fn(),
 }));
-vi.mock("../lib/audit/admin-event", () => ({
+vi.mock("../lib/audit/admin-event", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/audit/admin-event")>()),
   emitAdminEvent: emitAdminEventMock,
 }));
 
+// An admin-plane key's endpoint row and its audit row share one transaction
+// (lib/audit/admin-write.ts); a stand-in transaction keeps that path loadable
+// here. The real one is pinned against Postgres in the integration tests.
+vi.mock("../db/index", () => ({
+  db: {
+    transaction: async (callback: (tx: object) => Promise<unknown>) =>
+      callback({}),
+  },
+}));
+vi.mock("../db/repositories/audit-log-tx", () => ({
+  recordAuditInTransaction: vi.fn(async () => undefined),
+}));
+// TEST-EDIT (change budget): an admin-plane
+// change now opens the key's change budget inside its transaction (a lock and
+// a count statement), which this suite's stand-in transaction cannot run. The
+// budget is pinned in admin-plane-budget.test.ts and against Postgres in
+// admin-plane-rails.integration.test.ts; here it is opened as "no budget".
+vi.mock("../lib/admin-plane-budget", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/admin-plane-budget")>()),
+  openBudget: vi.fn(async () => null),
+}));
+
+// TEST-EDIT (endpoint namespace gate): every
+// endpoint create and update now runs in one transaction for every actor and
+// asks the gate under the namespace lock (db/repositories/endpoint-gate.repo).
+// The stand-ins answer as a namespace with no other restricted or private
+// endpoint would, and re-read the endpoint as the doubled repository returns
+// it (this suite only creates); the gate itself is pinned in
+// endpoint-namespace-gate.test.ts and against
+// Postgres in admin-plane-rails.integration.test.ts.
+vi.mock("../db/repositories/endpoint-gate.repo", () => ({
+  endpointGateRepository: {
+    lockNamespaces: vi.fn(async () => undefined),
+    // The ownership check on the namespace the endpoint serves is pinned in
+    // ownership-invariant.integration.test.ts and the impl cases below.
+    lockNamespaceForEndpoint: vi.fn(async () => undefined),
+    restrictedSiblingExists: vi.fn(async () => false),
+    gatedSiblingExists: vi.fn(async () => false),
+    // This suite only creates; nothing re-reads an endpoint.
+    lockEndpoint: vi.fn(async () => null),
+    clearRestrictionKey: vi.fn(async () => undefined),
+  },
+}));
+
+import { ClientSafeError } from "../lib/client-safe-error";
 import { endpointsImplementations } from "./endpoints.impl";
 
 const NAMESPACE_UUID = "11111111-1111-4111-8111-111111111111";
@@ -127,11 +173,30 @@ describe("endpoints.create — companion MCP server", () => {
     expect(result.success).toBe(true);
     expect(result.data).toMatchObject({ uuid: ENDPOINT_UUID });
 
-    // ... and the partial failure is carried where a caller can act on it,
-    // naming the underlying cause rather than a generic apology.
+    // ... and the partial failure is carried where a caller can act on it.
+    // An error that is not written for the caller (a driver error, whose text
+    // can quote SQL and values) is not quoted: the warning says the cause is
+    // unknown and the log holds it.
     expect(result.warning).toBeDefined();
     expect(result.warning).toContain("companion MCP server");
-    expect(result.warning).toContain("unique constraint");
+    expect(result.warning).toContain("unknown error");
+    expect(result.warning).not.toContain("unique constraint");
+  });
+
+  it("names the cause of a failed mint when the error was written for the caller", async () => {
+    apiKeyCreateMock.mockRejectedValue(
+      new ClientSafeError("The key name is already in use for this owner"),
+    );
+
+    const result = await endpointsImplementations.create(
+      createInput(),
+      USER_ID,
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.warning).toContain(
+      "The key name is already in use for this owner",
+    );
   });
 
   it("reports a warning when the MCP server insert itself fails", async () => {
@@ -143,9 +208,25 @@ describe("endpoints.create — companion MCP server", () => {
     );
 
     // Same rule: the endpoint stands, the caller is told. A silently absent
-    // MCP server is indistinguishable from one the user cannot find.
+    // MCP server is indistinguishable from one the user cannot find. The
+    // driver's own text is not quoted.
     expect(result.success).toBe(true);
-    expect(result.warning).toContain("db down");
+    expect(result.warning).toContain("companion MCP server was not");
+    expect(result.warning).toContain("unknown error");
+    expect(result.warning).not.toContain("db down");
+  });
+
+  it("names the cause of a failed server insert when the error was written for the caller", async () => {
+    mcpServersRepositoryMock.create.mockRejectedValue(
+      new ClientSafeError("Server name is invalid"),
+    );
+
+    const result = await endpointsImplementations.create(
+      createInput(),
+      USER_ID,
+    );
+
+    expect(result.warning).toContain("Server name is invalid");
   });
 
   it("still creates the server with an empty bearer token when the endpoint has no API-key gate", async () => {
@@ -175,5 +256,94 @@ describe("endpoints.create — companion MCP server", () => {
     expect(mcpServersRepositoryMock.create).not.toHaveBeenCalled();
     expect(result.success).toBe(true);
     expect(result.warning).toBeUndefined();
+  });
+});
+
+describe("endpoints.create: an admin-plane key cannot mint a key through the companion server", () => {
+  // The companion-server path mints an endpoint-scoped key straight in the
+  // repository, bypassing apiKeys.create and every rule that procedure holds an
+  // admin-plane key to. So a request authenticated by an admin-plane key of
+  // either scope may not ask for it, and is refused before any side effect.
+  const adminPlaneActor = (scope: "sync" | "operator") => ({
+    actor_id: USER_ID,
+    actor_label: "owner@example.test",
+    actor_ip: "203.0.113.5",
+    actor_user_agent: "test",
+    request_id: "r1",
+    admin_plane: {
+      key_uuid: "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b",
+      owner_user_id: USER_ID,
+      scope,
+    },
+  });
+
+  it.each(["sync", "operator"] as const)(
+    "refuses createMcpServer from a %s-scope key before any write",
+    async (scope) => {
+      const failure = await endpointsImplementations
+        .create(createInput(), USER_ID, adminPlaneActor(scope))
+        .catch((error) => error);
+
+      // A thrown tRPC error (HTTP 403), not `success: false` inside a 200.
+      expect(failure).toMatchObject({ code: "FORBIDDEN" });
+      expect(endpointsRepositoryMock.findByName).not.toHaveBeenCalled();
+      expect(endpointsRepositoryMock.create).not.toHaveBeenCalled();
+      expect(apiKeyCreateMock).not.toHaveBeenCalled();
+      expect(mcpServersRepositoryMock.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["true", true],
+    ["a truthy non-boolean", "yes"],
+    ["a number", 1],
+  ])("refuses createMcpServer that is %s", async (_label, value) => {
+    await expect(
+      endpointsImplementations.create(
+        createInput({ createMcpServer: value }),
+        USER_ID,
+        adminPlaneActor("operator"),
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(apiKeyCreateMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["false", false],
+    ["omitted", undefined],
+  ])(
+    "still creates the endpoint when createMcpServer is %s (the operator CLI's call)",
+    async (_label, value) => {
+      const result = await endpointsImplementations.create(
+        createInput({ createMcpServer: value }),
+        USER_ID,
+        adminPlaneActor("operator"),
+      );
+
+      expect(result.success).toBe(true);
+      expect(endpointsRepositoryMock.create).toHaveBeenCalledTimes(1);
+      // Handed the transaction handle, so its audit row shares it.
+      expect(endpointsRepositoryMock.create.mock.calls[0]).toHaveLength(2);
+      expect(apiKeyCreateMock).not.toHaveBeenCalled();
+      expect(mcpServersRepositoryMock.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it("leaves a human administrator's companion-server creation working", async () => {
+    const result = await endpointsImplementations.create(
+      createInput(),
+      USER_ID,
+      {
+        actor_id: USER_ID,
+        actor_label: "admin@example.test",
+        actor_ip: null,
+        actor_user_agent: null,
+        request_id: null,
+      },
+    );
+
+    expect(result.success).toBe(true);
+    expect(apiKeyCreateMock).toHaveBeenCalledTimes(1);
+    expect(mcpServersRepositoryMock.create).toHaveBeenCalledTimes(1);
   });
 });

@@ -93,6 +93,9 @@ export const EditServerFormSchema = z
     args: z.string().optional(),
     url: z.string().optional(),
     bearerToken: z.string().optional(),
+    // Remove the stored bearer token on save. Needed when the URL changes
+    // and the server should have no token at the new address.
+    clearBearerToken: z.boolean().optional(),
     headers: z.string().optional(),
     env: z.string().optional(),
     user_id: z.string().nullable().optional(),
@@ -339,9 +342,25 @@ export const UpdateMcpServerRequestSchema = z
     args: z.array(z.string()).optional(),
     env: z.record(z.string(), z.string()).optional(),
     url: z.string().optional(),
+    // A non-empty value replaces the stored bearer token; blank or omitted
+    // keeps it, unless the update changes the URL (then the update must
+    // replace or clear it, see mcp-servers.repo.ts planServerUpdate).
     bearerToken: z.string().optional(),
+    // Remove the stored bearer token. Not together with a new bearerToken.
+    clearBearerToken: z.boolean().optional(),
     headers: z.record(z.string(), z.string()).optional(),
     user_id: z.string().nullable().optional(),
+    // The marker of the metadata-only variant below. Declared here as a key
+    // that may never be present, so a request carrying it is judged by the
+    // strict variant alone: this schema drops unknown keys, and without the
+    // declaration a metadata-only request that also names a connection field
+    // would parse as a full update with the marker silently stripped.
+    metadata_only: z.never().optional(),
+  })
+  .refine((data) => !(data.clearBearerToken === true && data.bearerToken), {
+    message:
+      "clearBearerToken and a new bearerToken cannot be sent in the same update",
+    path: ["clearBearerToken"],
   })
   .refine(
     (data) => {
@@ -375,6 +394,54 @@ export const UpdateMcpServerResponseSchema = z.object({
   error: z.string().optional(),
 });
 
+/**
+ * The metadata-only variant of `mcpServers.update`: a rename and/or a new
+ * description, and nothing else. It exists so a caller that is not allowed to
+ * set a server's connection (and is never shown the stored one) can still
+ * rename a server without resending a type, URL or command: the full variant
+ * above requires them.
+ *
+ * Strict on purpose: any other key (a connection field, an owner, an unknown
+ * name) rejects the whole request, it is never dropped. `reason` and `run_id`
+ * are the change-context fields the procedure base reads from the raw input
+ * (see @repo/trpc `changeContextOf`); they are listed so a strict parse
+ * accepts them, and are validated there.
+ */
+export const UpdateMcpServerMetadataRequestSchema = z
+  .strictObject({
+    uuid: z.string().uuid(),
+    metadata_only: z.literal(true),
+    name: z
+      .string()
+      .min(1, "Name is required")
+      .regex(
+        /^[a-zA-Z0-9_-]+$/,
+        "Server name must only contain letters, numbers, underscores, and hyphens",
+      )
+      .refine(
+        (value) => !/_{2,}/.test(value),
+        "Server name cannot contain consecutive underscores",
+      )
+      .optional(),
+    description: z.string().optional(),
+    reason: z.string().nullish(),
+    run_id: z.string().nullish(),
+  })
+  .refine((data) => data.name !== undefined || data.description !== undefined, {
+    message: "A metadata-only update must carry a name or a description",
+    path: ["name"],
+  });
+
+/**
+ * What `mcpServers.update` accepts: the metadata-only variant, or the full
+ * variant it has always taken. The two cannot be confused (the full variant
+ * refuses the `metadata_only` key, the other requires it).
+ */
+export const UpdateMcpServerAnyRequestSchema = z.union([
+  UpdateMcpServerMetadataRequestSchema,
+  UpdateMcpServerRequestSchema,
+]);
+
 export type DeleteMcpServerRequest = z.infer<
   typeof DeleteMcpServerRequestSchema
 >;
@@ -385,6 +452,12 @@ export type DeleteMcpServerResponse = z.infer<
 
 export type UpdateMcpServerRequest = z.infer<
   typeof UpdateMcpServerRequestSchema
+>;
+export type UpdateMcpServerMetadataRequest = z.infer<
+  typeof UpdateMcpServerMetadataRequestSchema
+>;
+export type UpdateMcpServerAnyRequest = z.infer<
+  typeof UpdateMcpServerAnyRequestSchema
 >;
 
 export type UpdateMcpServerResponse = z.infer<
@@ -405,6 +478,49 @@ export const ReconnectMcpServerResponseSchema = z.object({
   message: z.string().optional(),
   error: z.string().optional(),
 });
+
+// `mcpServers.resetErrors`, the tRPC twin of the cookie-only REST route
+// `POST /metamcp/:endpoint_name/admin/reset-errors` (same body field, same
+// shared implementation). With `serverUuid`, that server's ERROR status is
+// cleared if it has one (an unknown uuid is NOT_FOUND); without it, every
+// server in ERROR is. The change `reason` is read from the raw input by the
+// procedure base, not by this schema.
+export const ResetMcpServerErrorsRequestSchema = z.object({
+  serverUuid: z.string().uuid().optional(),
+});
+
+/**
+ * Two separate answers. `reset` is what was committed: the servers whose
+ * ERROR status was cleared, in the same transaction as the change's audit
+ * row. `recovery` is what happened afterwards, when the gateway tried to
+ * reconnect those servers: it never undoes `reset`, and a recovery that is
+ * still running when the call answers is `pending` (read the server's status
+ * back with `mcpServers.list`). A server with nothing to connect (its row is
+ * gone, or a stdio server is disabled) is `skipped`, and a call whose servers
+ * were all skipped answers `skipped`, not `succeeded`. Names and uuids only,
+ * never error text.
+ */
+export const ResetMcpServerErrorsResponseSchema = z.object({
+  reset: z.array(z.object({ uuid: z.string(), name: z.string() })),
+  recovery: z.object({
+    status: z.enum(["not_needed", "succeeded", "failed", "pending", "skipped"]),
+    servers: z.array(
+      z.object({
+        uuid: z.string(),
+        name: z.string(),
+        status: z.enum(["connected", "failed", "pending", "skipped"]),
+      }),
+    ),
+  }),
+});
+
+export type ResetMcpServerErrorsRequest = z.infer<
+  typeof ResetMcpServerErrorsRequestSchema
+>;
+
+export type ResetMcpServerErrorsResponse = z.infer<
+  typeof ResetMcpServerErrorsResponseSchema
+>;
 
 export type ReconnectMcpServerRequest = z.infer<
   typeof ReconnectMcpServerRequestSchema
@@ -457,6 +573,7 @@ export const McpServerUpdateInputSchema = z.object({
   env: z.record(z.string(), z.string()).optional(),
   url: z.string().nullable().optional(),
   bearerToken: z.string().nullable().optional(),
+  clearBearerToken: z.boolean().optional(),
   headers: z.record(z.string(), z.string()).optional(),
   user_id: z.string().nullable().optional(),
 });

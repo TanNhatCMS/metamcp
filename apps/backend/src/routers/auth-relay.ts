@@ -6,6 +6,7 @@ import {
 } from "@/lib/audit/audit-emitter";
 import { emitAuthRelayEvent } from "@/lib/audit/auth-relay-audit";
 import { isCorsResponseHeader } from "@/lib/cors-policy";
+import { describeDbError } from "@/lib/db-error-summary";
 import { INTERNAL_ERROR_BODY } from "@/middleware/error-handler.middleware";
 import logger from "@/utils/logger";
 
@@ -75,10 +76,21 @@ export const authApiRelay = async (
     // emitting one cannot silently replace the deliberate policy applied by
     // `authApiCorsMiddleware` with an upstream default — on the one route in
     // this app whose responses carry the session.
+    //
+    // `Set-Cookie` is the one header that cannot go through `forEach` and
+    // `setHeader`: `forEach` yields each cookie as its own entry (Node 24), and
+    // `setHeader` replaces rather than appends, so each call overwrites the last
+    // and a response carrying two cookies (the session token plus the "remember me"
+    // marker, or the several cookies a sign-out expires) would reach the browser
+    // with only the last one. `getSetCookie()` returns each cookie as its own
+    // entry, and `setHeader` with an array writes one header line per entry.
     response.headers.forEach((value, key) => {
       if (isCorsResponseHeader(key)) return;
+      if (key.toLowerCase() === "set-cookie") return;
       res.setHeader(key, value);
     });
+    const cookies = response.headers.getSetCookie();
+    if (cookies.length > 0) res.setHeader("set-cookie", cookies);
 
     // Send body
     const body = await response.text();
@@ -118,7 +130,7 @@ export const authApiRelay = async (
     // error naming internal hosts, table and column names — and `/api/auth/*`
     // is unauthenticated by definition, so whoever provokes the failure needs
     // no credentials to read whatever came back.
-    logger.error("Auth route error:", error);
+    logger.error("Auth route error:", describeDbError(error));
     res.status(500).json(INTERNAL_ERROR_BODY);
   }
 };

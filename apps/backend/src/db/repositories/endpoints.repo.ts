@@ -4,14 +4,20 @@ import {
   EndpointCreateInput,
   EndpointUpdateInput,
 } from "@repo/zod-types";
-import { and, desc, eq, isNull, or } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 
 import { db } from "../index";
 import { endpointsTable, namespacesTable } from "../schema";
+import type { DbExecutor } from "./db-executor";
 
 export class EndpointsRepository {
-  async create(input: EndpointCreateInput): Promise<DatabaseEndpoint> {
-    const [createdEndpoint] = await db
+  async create(
+    input: EndpointCreateInput,
+    // The caller's transaction when it holds one (an admin-plane write records
+    // its audit row in the same transaction). Omitted, the pool is used.
+    executor?: DbExecutor,
+  ): Promise<DatabaseEndpoint> {
+    const [createdEndpoint] = await (executor ?? db)
       .insert(endpointsTable)
       .values({
         name: input.name,
@@ -19,9 +25,14 @@ export class EndpointsRepository {
         namespace_uuid: input.namespace_uuid,
         enable_api_key_auth: input.enable_api_key_auth ?? true,
         require_scoped_api_key: input.require_scoped_api_key ?? false,
-        // Persisted here so an endpoint can be created already-restricted; the
-        // create handler forces require_scoped_api_key on alongside it.
+        // Persisted here so an endpoint can be created already-restricted.
+        // Independent of require_scoped_api_key.
         restricted: input.restricted ?? false,
+        // When the restriction began (migration 0047). Created restricted is
+        // not a transition an admin-plane key made, so the key half of the
+        // marker stays NULL: such a restriction is never one a key may roll
+        // back.
+        restricted_at: input.restricted ? sql`clock_timestamp()` : null,
         enable_max_rate: input.enable_max_rate ?? false,
         enable_client_max_rate: input.enable_client_max_rate ?? false,
         max_rate: input.max_rate,
@@ -458,8 +469,11 @@ export class EndpointsRepository {
     return deletedEndpoint;
   }
 
-  async update(input: EndpointUpdateInput): Promise<DatabaseEndpoint> {
-    const [updatedEndpoint] = await db
+  async update(
+    input: EndpointUpdateInput,
+    executor?: DbExecutor,
+  ): Promise<DatabaseEndpoint> {
+    const [updatedEndpoint] = await (executor ?? db)
       .update(endpointsTable)
       .set({
         name: input.name,

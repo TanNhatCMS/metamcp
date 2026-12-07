@@ -8,7 +8,9 @@ import {
   ListMcpServersResponseSchema,
   ReconnectMcpServerRequestSchema,
   ReconnectMcpServerResponseSchema,
-  UpdateMcpServerRequestSchema,
+  ResetMcpServerErrorsRequestSchema,
+  ResetMcpServerErrorsResponseSchema,
+  UpdateMcpServerAnyRequestSchema,
   UpdateMcpServerResponseSchema,
 } from "@repo/zod-types";
 import { z } from "zod";
@@ -19,7 +21,13 @@ import {
   auditActor,
   protectedProcedure,
   router,
+  type ServerDetailLevel,
+  serverDetailLevelOf,
 } from "../../trpc";
+import {
+  type TopologyRemovalImplementations,
+  topologyRemovalProcedures,
+} from "./topology-removal";
 
 // Define the MCP servers router with procedure definitions
 // The actual implementation will be provided by the backend
@@ -31,19 +39,22 @@ export const createMcpServersRouter = (
       userId: string,
       actor: AuditActor,
     ) => Promise<z.infer<typeof CreateMcpServerResponseSchema>>;
-    // `isAdmin` decides whether the serialized servers keep their connection
-    // URL and credential fields (env / bearerToken / headers / command /
-    // args) or come back redacted. It is threaded from `ctx.user.role` at
-    // the call site below rather than re-derived in the impl, so the RBAC
-    // source of truth stays the session role that `adminProcedure` uses.
+    // `detail` decides how much of each server's stored connection the reply
+    // carries (full for a person signed in as an administrator, names only for
+    // an admin-plane key, nothing for a member). It is decided here, from the
+    // verified request context (`serverDetailLevelOf`), and passed on as a
+    // required argument: the implementation and the serializers have no
+    // default, so a reply cannot carry a connection by omission. `create` and
+    // `update` take the same decision from the actor they are given.
     list: (
       userId: string,
-      isAdmin: boolean,
+      detail: ServerDetailLevel,
     ) => Promise<z.infer<typeof ListMcpServersResponseSchema>>;
-    // Every server regardless of owner; the caller id preserves credential
-    // redaction on another owner's private rows even in this admin inventory.
+    // Every server regardless of owner; the caller id keeps another owner's
+    // private rows redacted whatever the level, even in this admin inventory.
     listAll: (
       userId: string,
+      detail: ServerDetailLevel,
     ) => Promise<z.infer<typeof ListMcpServersResponseSchema>>;
     bulkImport: (
       input: z.infer<typeof BulkImportMcpServersRequestSchema>,
@@ -55,7 +66,7 @@ export const createMcpServersRouter = (
         uuid: string;
       },
       userId: string,
-      isAdmin: boolean,
+      detail: ServerDetailLevel,
     ) => Promise<z.infer<typeof GetMcpServerResponseSchema>>;
     delete: (
       input: {
@@ -65,7 +76,7 @@ export const createMcpServersRouter = (
       actor: AuditActor,
     ) => Promise<z.infer<typeof DeleteMcpServerResponseSchema>>;
     update: (
-      input: z.infer<typeof UpdateMcpServerRequestSchema>,
+      input: z.infer<typeof UpdateMcpServerAnyRequestSchema>,
       userId: string,
       actor: AuditActor,
     ) => Promise<z.infer<typeof UpdateMcpServerResponseSchema>>;
@@ -80,19 +91,27 @@ export const createMcpServersRouter = (
       userId: string,
       isAdmin: boolean,
     ) => Promise<z.infer<typeof ReconnectMcpServerResponseSchema>>;
-  },
+    resetErrors: (
+      input: z.infer<typeof ResetMcpServerErrorsRequestSchema>,
+      actor: AuditActor,
+    ) => Promise<z.infer<typeof ResetMcpServerErrorsResponseSchema>>;
+  } & TopologyRemovalImplementations,
 ) => {
   return router({
+    // Leaf-only removal by an admin or the operator key (see
+    // ./topology-removal); the broad `delete` below stays human-only.
+    ...topologyRemovalProcedures(implementations),
+
     // Protected (deliberate): members legitimately see the server inventory
     // in their dashboard, so this stays protectedProcedure. The disclosure
-    // fix is redaction inside the serializer, driven by the flag below —
+    // fix is redaction inside the serializer, driven by the level below —
     // admin-gating the whole list would blank the member UI instead.
     list: protectedProcedure
       .output(ListMcpServersResponseSchema)
       .query(async ({ ctx }) => {
         return await implementations.list(
           ctx.user.id,
-          ctx.user.role === "admin",
+          serverDetailLevelOf(ctx),
         );
       }),
 
@@ -105,18 +124,21 @@ export const createMcpServersRouter = (
     listAll: adminProcedure
       .output(ListMcpServersResponseSchema)
       .query(async ({ ctx }) => {
-        return await implementations.listAll(ctx.user.id);
+        return await implementations.listAll(
+          ctx.user.id,
+          serverDetailLevelOf(ctx),
+        );
       }),
 
     // Protected: Get single MCP server by UUID — same contract as `list`.
     get: protectedProcedure
-      .input(z.object({ uuid: z.string() }))
+      .input(z.object({ uuid: z.string().uuid() }))
       .output(GetMcpServerResponseSchema)
       .query(async ({ input, ctx }) => {
         return await implementations.get(
           input,
           ctx.user.id,
-          ctx.user.role === "admin",
+          serverDetailLevelOf(ctx),
         );
       }),
 
@@ -149,7 +171,7 @@ export const createMcpServersRouter = (
 
     // Admin only: Delete MCP server
     delete: adminProcedure
-      .input(z.object({ uuid: z.string() }))
+      .input(z.object({ uuid: z.string().uuid() }))
       .output(DeleteMcpServerResponseSchema)
       .mutation(async ({ input, ctx }) => {
         return await implementations.delete(
@@ -159,9 +181,14 @@ export const createMcpServersRouter = (
         );
       }),
 
-    // Admin only: Update MCP server
+    // Admin only: Update MCP server. Two request variants: the full one every
+    // caller has always used (type plus a URL or command, and the rest), and a
+    // strict metadata-only one (`metadata_only: true` with a name and/or a
+    // description) that carries no connection field at all. An operator-scope
+    // admin-plane key may send only the second; the implementation refuses the
+    // first from it.
     update: adminProcedure
-      .input(UpdateMcpServerRequestSchema)
+      .input(UpdateMcpServerAnyRequestSchema)
       .output(UpdateMcpServerResponseSchema)
       .mutation(async ({ input, ctx }) => {
         return await implementations.update(
@@ -169,6 +196,21 @@ export const createMcpServersRouter = (
           ctx.user.id,
           auditActor(ctx),
         );
+      }),
+
+    // Admin only, and on the operator scope's set: clear the ERROR status of
+    // one server (`serverUuid`) or of every server in ERROR. The tRPC twin of
+    // the cookie-only REST route `POST /metamcp/:endpoint_name/admin/reset-errors`,
+    // sharing its implementation (lib/metamcp/reset-server-errors): the status
+    // change and its audit row commit together, an unknown server is
+    // NOT_FOUND, and connection recovery starts only after the commit and is
+    // reported apart from it. The REST route stays session-only, so an
+    // admin-plane key reaches this action here and nowhere else.
+    resetErrors: adminProcedure
+      .input(ResetMcpServerErrorsRequestSchema)
+      .output(ResetMcpServerErrorsResponseSchema)
+      .mutation(async ({ input, ctx }) => {
+        return await implementations.resetErrors(input, auditActor(ctx));
       }),
 
     // Protected (deliberate): Reconnect MCP server (drop pooled upstream

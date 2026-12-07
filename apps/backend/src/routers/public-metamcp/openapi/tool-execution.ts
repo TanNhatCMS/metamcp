@@ -1,9 +1,12 @@
-import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequest, McpError } from "@modelcontextprotocol/sdk/types.js";
 import express from "express";
 
 import logger from "@/utils/logger";
 
+import { backendErrorForLogging } from "../../../lib/metamcp/backend-auth-rejection";
+import { isBackendUnavailableError } from "../../../lib/metamcp/backend-unavailable";
 import { resolveCallerContext } from "../../../lib/metamcp/caller-context";
+import { callerFacingBackendMessage } from "../../../lib/metamcp/caller-facing-error";
 import { resolveClientIdentity } from "../../../lib/metamcp/consumer-identity-resolver";
 import { metaMcpServerPool } from "../../../lib/metamcp/metamcp-server-pool";
 import { createMiddlewareEnabledHandlers } from "./handlers";
@@ -85,11 +88,41 @@ export const executeToolWithMiddleware = async (
     // line: `tool_name` is a URL-decoded path segment, so an embedded CR/LF
     // would forge whole log lines. Same discipline as the mcp-proxy
     // connection log.
-    logger.error(`Error executing tool ${JSON.stringify(toolName)}:`, error);
+    //
+    // The error is logged through backendErrorForLogging: this catch sees the
+    // rethrown backend error as the handlers left it, so a backend's HTTP
+    // 401/403 would otherwise put its response body in this line even though
+    // the handler and audit lines keep it out. A refusal logs its status only;
+    // any other failure keeps its diagnostic. Configuration failures are
+    // replaced with a fixed error at their DB boundary in handlers.ts.
+    logger.error(
+      `Error executing tool ${JSON.stringify(toolName)}:`,
+      backendErrorForLogging(error),
+    );
 
     // Handle different types of errors
+    if (isBackendUnavailableError(error)) {
+      // A mounted server could not be used and the tool did not run. The
+      // status stays 404, the code a routing miss has always answered here,
+      // because live pipelines retry around this endpoint and key on its
+      // status; moving the transient case to 503 is a separate decision. The
+      // body says what happened, so a caller can tell it from a typo.
+      return res.status(404).json({
+        error: "Backend unavailable",
+        message: error.message,
+        retryable: true,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
     if (error instanceof Error) {
-      if (error.message.includes("Unknown tool")) {
+      // An upstream failure body may mention an unknown tool. Its transport
+      // classification takes precedence over the legacy message check.
+      const backendMessage = callerFacingBackendMessage(error);
+      if (
+        backendMessage === undefined &&
+        error.message.includes("Unknown tool")
+      ) {
         return res.status(404).json({
           error: "Tool not found",
           message: `Tool '${toolName}' not found`,
@@ -97,9 +130,21 @@ export const executeToolWithMiddleware = async (
         });
       }
 
+      // A transport failure or an upstream 401, 403 or 5xx answer is replaced
+      // by fixed text and its status class; the raw text is in the log above.
+      // A backend's own JSON-RPC answer (a validation refusal, a not-found)
+      // and the gateway's own errors keep their text: agents read it to
+      // correct the next call. The status stays 500 either way.
       return res.status(500).json({
         error: "Tool execution failed",
-        message: error.message,
+        message: backendMessage ?? error.message,
+        ...(error instanceof McpError &&
+        typeof error.data === "object" &&
+        error.data !== null &&
+        "retryable" in error.data &&
+        error.data.retryable === true
+          ? { retryable: true }
+          : {}),
         timestamp: new Date().toISOString(),
       });
     }

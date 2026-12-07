@@ -63,6 +63,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useTranslations } from "@/hooks/useTranslations";
+import { canToggleApiKeyActive } from "@/lib/api-key-active-toggle";
 import { authClient } from "@/lib/auth-client";
 import { trpc } from "@/lib/trpc";
 import { createTranslatedZodResolver } from "@/lib/zod-resolver";
@@ -169,7 +170,9 @@ export default function ApiKeysPage() {
   // ownership and last-used audit row, unlike DELETE which destroys the only
   // record of who held the credential. The backend audits is_active=false
   // under its own apikey.revoke verb, so an incident review can answer "which
-  // keys were killed, by whom, when" from the action column.
+  // keys were killed, by whom, when" from the action column, and an
+  // administrator's re-activation under apikey.reactivate. A member cannot
+  // re-activate (FORBIDDEN); onError shows any refusal.
   const updateMutation = trpc.frontend.apiKeys.update.useMutation({
     onSuccess: (data) => {
       refetch();
@@ -202,6 +205,9 @@ export default function ApiKeysPage() {
       // below flips it and clears the data-plane inputs, which are mutually
       // exclusive with a control-plane key.
       admin_plane: undefined,
+      // Scope of a control-plane key (migration 0043). Only set while the
+      // admin-plane box is ticked, where it starts at the narrow `sync`.
+      admin_plane_scope: undefined,
     },
   });
 
@@ -224,9 +230,11 @@ export default function ApiKeysPage() {
     setDeleteDialogOpen(true);
   };
 
-  // Toggle sends the OPPOSITE of the current state so one button serves both
-  // directions. No confirm dialog: deactivate is reversible (reactivate is
-  // the same control), unlike the destructive DELETE which stays confirm-gated.
+  // Toggle sends the OPPOSITE of the current state. For an administrator one
+  // button serves both directions; a member sees it only on an active key
+  // (deactivate), because re-activation is administrator-only
+  // (`canToggleApiKeyActive`). No confirm dialog: deactivate is reversible by
+  // an administrator, unlike the destructive DELETE which stays confirm-gated.
   const handleToggleActive = (apiKey: { uuid: string; is_active: boolean }) => {
     updateMutation.mutate({ uuid: apiKey.uuid, is_active: !apiKey.is_active });
   };
@@ -258,9 +266,19 @@ export default function ApiKeysPage() {
   // authenticates on /trpc as its owner and is refused on the data plane.
   // Surfaced loudly in the admin list so it can never be mistaken for a
   // data-plane key.
-  const renderAdminPlaneBadge = (adminPlane: boolean) =>
+  //
+  // The badge names the key's scope (migration 0043): an `operator` key can do
+  // far more than a `sync` (CI) key, and the list must say which is which.
+  const renderAdminPlaneBadge = (
+    adminPlane: boolean,
+    scope: "sync" | "operator",
+  ) =>
     adminPlane ? (
-      <Badge variant="warning">{t("api-keys:adminPlaneBadge")}</Badge>
+      <Badge variant="warning">
+        {scope === "operator"
+          ? t("api-keys:adminPlaneBadgeOperator")
+          : t("api-keys:adminPlaneBadgeSync")}
+      </Badge>
     ) : null;
 
   // Better-auth ids are opaque ~32-char strings — shorten for badge display.
@@ -401,6 +419,14 @@ export default function ApiKeysPage() {
                           onCheckedChange={(checked) => {
                             const on = checked === true;
                             form.setValue("admin_plane", on ? true : undefined);
+                            // The scope exists only on an admin-plane key and
+                            // starts at the narrow one; unticking clears it so
+                            // the request never carries a scope without the
+                            // flag (the schema refuses that).
+                            form.setValue(
+                              "admin_plane_scope",
+                              on ? "sync" : undefined,
+                            );
                             if (on) {
                               form.setValue("endpoint_uuid", undefined);
                               form.setValue("all_endpoints", undefined);
@@ -425,6 +451,44 @@ export default function ApiKeysPage() {
                           </p>
                         </div>
                       </div>
+                      {form.watch("admin_plane") === true && (
+                        <div>
+                          <Label
+                            htmlFor="admin-plane-scope"
+                            className="text-sm font-medium"
+                          >
+                            {t("api-keys:adminPlaneScope")}
+                          </Label>
+                          <Select
+                            value={form.watch("admin_plane_scope") ?? "sync"}
+                            onValueChange={(value) =>
+                              form.setValue(
+                                "admin_plane_scope",
+                                value === "operator" ? "operator" : "sync",
+                              )
+                            }
+                          >
+                            <SelectTrigger id="admin-plane-scope">
+                              <SelectValue
+                                placeholder={t("api-keys:adminPlaneScope")}
+                              />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="sync">
+                                {t("api-keys:adminPlaneScopeSync")}
+                              </SelectItem>
+                              <SelectItem value="operator">
+                                {t("api-keys:adminPlaneScopeOperator")}
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                          <p className="text-xs text-muted-foreground mt-1">
+                            {form.watch("admin_plane_scope") === "operator"
+                              ? t("api-keys:adminPlaneScopeOperatorDescription")
+                              : t("api-keys:adminPlaneScopeSyncDescription")}
+                          </p>
+                        </div>
+                      )}
                       <div>
                         <Label
                           htmlFor="ownership"
@@ -699,28 +763,33 @@ export default function ApiKeysPage() {
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-1">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() =>
-                          handleToggleActive({
-                            uuid: apiKey.uuid,
-                            is_active: apiKey.is_active,
-                          })
-                        }
-                        disabled={updateMutation.isPending}
-                        title={
-                          apiKey.is_active
-                            ? t("api-keys:deactivate")
-                            : t("api-keys:reactivate")
-                        }
-                      >
-                        {apiKey.is_active ? (
-                          <Ban className="h-4 w-4" />
-                        ) : (
-                          <RotateCcw className="h-4 w-4" />
-                        )}
-                      </Button>
+                      {canToggleApiKeyActive({
+                        isActive: apiKey.is_active,
+                        isAdmin,
+                      }) && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            handleToggleActive({
+                              uuid: apiKey.uuid,
+                              is_active: apiKey.is_active,
+                            })
+                          }
+                          disabled={updateMutation.isPending}
+                          title={
+                            apiKey.is_active
+                              ? t("api-keys:deactivate")
+                              : t("api-keys:reactivate")
+                          }
+                        >
+                          {apiKey.is_active ? (
+                            <Ban className="h-4 w-4" />
+                          ) : (
+                            <RotateCcw className="h-4 w-4" />
+                          )}
+                        </Button>
+                      )}
                       {/* Delete stays confirm-gated (AlertDialog below) and is
                           visually demoted with destructive color: deactivate is
                           the preferred, reversible, record-preserving kill. */}
@@ -815,7 +884,10 @@ export default function ApiKeysPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-1 flex-wrap">
-                          {renderAdminPlaneBadge(apiKey.admin_plane)}
+                          {renderAdminPlaneBadge(
+                            apiKey.admin_plane,
+                            apiKey.admin_plane_scope,
+                          )}
                           {renderScopeBadge(apiKey.endpoint_uuid)}
                           {renderIdentityBadge(
                             apiKey.acts_as_email ??
@@ -858,28 +930,35 @@ export default function ApiKeysPage() {
                             apiKey={apiKey}
                             onSaved={() => refetchAll()}
                           />
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() =>
-                              handleToggleActive({
-                                uuid: apiKey.uuid,
-                                is_active: apiKey.is_active,
-                              })
-                            }
-                            disabled={updateMutation.isPending}
-                            title={
-                              apiKey.is_active
-                                ? t("api-keys:deactivate")
-                                : t("api-keys:reactivate")
-                            }
-                          >
-                            {apiKey.is_active ? (
-                              <Ban className="h-4 w-4" />
-                            ) : (
-                              <RotateCcw className="h-4 w-4" />
-                            )}
-                          </Button>
+                          {/* This table renders only for an administrator;
+                              the same gate keeps the rule in one place. */}
+                          {canToggleApiKeyActive({
+                            isActive: apiKey.is_active,
+                            isAdmin,
+                          }) && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() =>
+                                handleToggleActive({
+                                  uuid: apiKey.uuid,
+                                  is_active: apiKey.is_active,
+                                })
+                              }
+                              disabled={updateMutation.isPending}
+                              title={
+                                apiKey.is_active
+                                  ? t("api-keys:deactivate")
+                                  : t("api-keys:reactivate")
+                              }
+                            >
+                              {apiKey.is_active ? (
+                                <Ban className="h-4 w-4" />
+                              ) : (
+                                <RotateCcw className="h-4 w-4" />
+                              )}
+                            </Button>
+                          )}
                           {/* Delete stays confirm-gated (AlertDialog below) and
                               is visually demoted with destructive color:
                               deactivate is the preferred, reversible,

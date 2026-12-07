@@ -28,7 +28,11 @@ vi.mock("@/utils/logger", () => ({
   },
 }));
 
-const { usersRepoMock } = vi.hoisted(() => ({
+// `events` records the order of the transaction's commit and the M365 cache
+// flush, so a test can show the flush follows the commit.
+const { usersRepoMock, invalidateUserMock, events } = vi.hoisted(() => ({
+  events: [] as string[],
+  invalidateUserMock: vi.fn(),
   usersRepoMock: {
     findById: vi.fn(),
     listAll: vi.fn(),
@@ -41,6 +45,44 @@ const { usersRepoMock } = vi.hoisted(() => ({
 
 vi.mock("../db/repositories", () => ({
   usersRepository: usersRepoMock,
+}));
+vi.mock("../lib/m365/mint-service", () => ({
+  m365MintService: {
+    invalidateUser: (userId: string) => {
+      events.push(`invalidate:${userId}`);
+      invalidateUserMock(userId);
+    },
+  },
+}));
+
+// TEST-EDIT (account rails): an account
+// change now runs in one transaction that locks the enabled administrators
+// and the target first and judges the rails on them. The stand-ins below
+// answer as the rows would for an enabled member target with two enabled
+// administrators; the rails themselves are pinned in account-rails.test.ts and
+// against Postgres in admin-plane-rails.integration.test.ts.
+vi.mock("../db/repositories/admin-plane-locks", () => ({
+  lockAdminPlaneBudget: vi.fn(async () => undefined),
+  lockEndpointNamespaces: vi.fn(async () => undefined),
+  lockAccountTarget: vi.fn(async (_tx: unknown, id: string) => ({
+    target: { id, role: "member", disabled: false },
+    enabledAdminIds: ["admin-1", "admin-2"],
+  })),
+  lockAccountForRevoke: vi.fn(async (_tx: unknown, id: string) => ({
+    id,
+    role: "member",
+    disabled: false,
+  })),
+  ownsActiveAdminPlaneKey: vi.fn(async () => false),
+}));
+vi.mock("../db/index", () => ({
+  db: {
+    transaction: async (callback: (tx: object) => Promise<unknown>) => {
+      const result = await callback({ id: "tx" });
+      events.push("commit");
+      return result;
+    },
+  },
 }));
 
 import { usersImplementations } from "./users.impl";
@@ -68,6 +110,7 @@ const IMPACT = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  events.length = 0;
   usersRepoMock.findById.mockResolvedValue({
     id: TARGET_ID,
     email: "attacker@example.invalid",
@@ -179,10 +222,13 @@ describe("usersImplementations.setDisabled", () => {
       ADMIN_ID,
     );
 
+    // TEST-EDIT (account rails): the write
+    // now also receives the transaction the rails ran in (the last argument).
     expect(usersRepoMock.setDisabled).toHaveBeenCalledWith(
       TARGET_ID,
       true,
       ADMIN_ID,
+      { id: "tx" },
     );
     expect(result).toEqual({
       success: true,
@@ -202,10 +248,13 @@ describe("usersImplementations.setDisabled", () => {
       ADMIN_ID,
     );
 
+    // TEST-EDIT (account rails): the write
+    // now also receives the transaction the rails ran in (the last argument).
     expect(usersRepoMock.setDisabled).toHaveBeenCalledWith(
       TARGET_ID,
       false,
       ADMIN_ID,
+      { id: "tx" },
     );
     expect(result).toEqual({
       success: true,
@@ -247,7 +296,11 @@ describe("usersImplementations.revokeAccess", () => {
       ADMIN_ID,
     );
 
-    expect(usersRepoMock.revokeAccess).toHaveBeenCalledWith(TARGET_ID);
+    // TEST-EDIT (account rails): the write
+    // now also receives the transaction the rails ran in (the last argument).
+    expect(usersRepoMock.revokeAccess).toHaveBeenCalledWith(TARGET_ID, {
+      id: "tx",
+    });
     expect(result).toEqual({
       success: true,
       message: "Access revoked",
@@ -313,7 +366,11 @@ describe("usersImplementations.delete", () => {
       ADMIN_ID,
     );
 
-    expect(usersRepoMock.deleteById).toHaveBeenCalledWith(TARGET_ID);
+    // TEST-EDIT (account rails): the write
+    // now also receives the transaction the rails ran in (the last argument).
+    expect(usersRepoMock.deleteById).toHaveBeenCalledWith(TARGET_ID, {
+      id: "tx",
+    });
     // Once the rows are gone the cascade cannot be reconstructed, so the
     // audit log line has to be built from a reading taken first.
     expect(order).toEqual(["preview", "delete"]);
@@ -353,5 +410,74 @@ describe("usersImplementations.delete", () => {
     // is a SUCCESSFUL response carrying a failure string — the mask does not
     // reach it, so the impl has to do the masking itself.
     expect(result.message).not.toContain("db-internal.umbrella.lan");
+  });
+});
+
+/**
+ * A user's cached Graph access token (up to about an hour) and any held
+ * rotation are flushed when the account's access is cut, so the next M365 call
+ * goes back to the database and finds the reset or missing grant. The flush
+ * follows the commit, and only a change that committed flushes.
+ */
+describe("M365 token cache flush after revoke, disable and delete", () => {
+  it("revokeAccess flushes the target's cache after the transaction commits", async () => {
+    await usersImplementations.revokeAccess({ user_id: TARGET_ID }, ADMIN_ID);
+
+    expect(invalidateUserMock).toHaveBeenCalledTimes(1);
+    expect(invalidateUserMock).toHaveBeenCalledWith(TARGET_ID);
+    expect(events).toEqual(["commit", `invalidate:${TARGET_ID}`]);
+  });
+
+  it("setDisabled flushes the target's cache after the transaction commits", async () => {
+    await usersImplementations.setDisabled(
+      { user_id: TARGET_ID, disabled: true },
+      ADMIN_ID,
+    );
+
+    expect(invalidateUserMock).toHaveBeenCalledWith(TARGET_ID);
+    expect(events).toEqual(["commit", `invalidate:${TARGET_ID}`]);
+  });
+
+  it("delete flushes the target's cache after the transaction commits", async () => {
+    await usersImplementations.delete({ user_id: TARGET_ID }, ADMIN_ID);
+
+    expect(invalidateUserMock).toHaveBeenCalledWith(TARGET_ID);
+    expect(events).toEqual(["commit", `invalidate:${TARGET_ID}`]);
+  });
+
+  it("flushes nothing when the account was not found", async () => {
+    usersRepoMock.findById.mockResolvedValue(undefined);
+    await usersImplementations.revokeAccess({ user_id: "ghost" }, ADMIN_ID);
+    await usersImplementations.delete({ user_id: "ghost" }, ADMIN_ID);
+    usersRepoMock.setDisabled.mockResolvedValue(undefined);
+    await usersImplementations.setDisabled(
+      { user_id: "ghost", disabled: true },
+      ADMIN_ID,
+    );
+
+    expect(invalidateUserMock).not.toHaveBeenCalled();
+  });
+
+  it("flushes nothing when the write failed or was refused", async () => {
+    usersRepoMock.revokeAccess.mockRejectedValue(new Error("deadlock"));
+    usersRepoMock.setDisabled.mockRejectedValue(new Error("deadlock"));
+    usersRepoMock.deleteById.mockRejectedValue(new Error("deadlock"));
+
+    await expect(
+      usersImplementations.revokeAccess({ user_id: TARGET_ID }, ADMIN_ID),
+    ).rejects.toBeDefined();
+    await expect(
+      usersImplementations.setDisabled(
+        { user_id: TARGET_ID, disabled: true },
+        ADMIN_ID,
+      ),
+    ).rejects.toBeDefined();
+    await usersImplementations.delete({ user_id: TARGET_ID }, ADMIN_ID);
+    // Self-targeted calls are refused before any write.
+    await expect(
+      usersImplementations.revokeAccess({ user_id: ADMIN_ID }, ADMIN_ID),
+    ).rejects.toBeDefined();
+
+    expect(invalidateUserMock).not.toHaveBeenCalled();
   });
 });

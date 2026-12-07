@@ -249,10 +249,40 @@ export function isLoopbackRedirectUri(uri: string): boolean {
   }
 }
 
+/**
+ * The callback rule for anonymous self-registration (`POST /oauth/register`):
+ * plain `http` on an exact loopback host (`localhost`, `127.0.0.1`, `[::1]`),
+ * any port.
+ *
+ * Applied ONLY at that door, after the shared registration core has accepted
+ * the URI, so every shared rule (userinfo, fragment, the gateway's internal
+ * port, the host allowlist) has already run. It is deliberately not folded
+ * into `isAllowedRedirectUri`: that validator also serves the admin create
+ * dialog and every existing client's authorize request, where hosted
+ * callbacks (claude.ai, claude.com) are legitimate. A hosted client is one an
+ * administrator creates.
+ *
+ * `isLoopbackRedirectUri` alone is not enough: it checks the host only and
+ * also accepts `https://localhost`, which no installed client listens on.
+ * Requiring `http:` keeps the self-registration door to the RFC 8252 section
+ * 7.3 shape and nothing else.
+ */
+export function isDcrLoopbackRedirectUri(uri: unknown): boolean {
+  if (typeof uri !== "string") {
+    return false;
+  }
+  try {
+    return new URL(uri).protocol === "http:" && isLoopbackRedirectUri(uri);
+  } catch {
+    return false;
+  }
+}
+
 /** Why a redirect_uri was refused. Machine-readable so tests can pin the rule. */
 export type RedirectUriRejectionReason =
   | "not_a_string"
   | "unparseable"
+  | "control_or_whitespace"
   | "unsupported_scheme"
   | "insecure_scheme_non_loopback"
   | "userinfo_present"
@@ -303,6 +333,7 @@ export function resolveDcrAllowedHosts(): string[] {
  * resolved it.
  *
  * Rules, all of which must pass:
+ *  0. No control or whitespace character anywhere in the string.
  *  1. Parses under the WHATWG URL parser.
  *  2. `https` for non-loopback; `http` only for loopback. Every other scheme
  *     is refused, which generalises the old `javascript:`/`data:` special case.
@@ -321,6 +352,17 @@ export function isAllowedRedirectUri(
 ): RedirectUriCheck {
   if (typeof uri !== "string") {
     return { ok: false, reason: "not_a_string" };
+  }
+
+  // Control and whitespace characters anywhere in the string are refused before
+  // the parse. The WHATWG parser silently strips leading and trailing ones and
+  // tabs and newlines inside, so a value carrying them parses as a different URL
+  // from the string that would be stored, compared and logged. Only these
+  // characters are refused: legitimate URIs normalize under the parser (default
+  // ports, host case, percent-encoding), so the parsed form is deliberately NOT
+  // required to equal the input.
+  if (/[\p{Cc}\s]/u.test(uri)) {
+    return { ok: false, reason: "control_or_whitespace" };
   }
 
   let parsed: URL;
@@ -479,7 +521,12 @@ export const GRANTED_OAUTH_SCOPE = "mcp";
 export function getBaseUrl(req: express.Request): string {
   // Prioritize APP_URL environment variable
   if (process.env.APP_URL) {
-    return process.env.APP_URL;
+    // Normalize the operator-configured origin before appending OAuth paths:
+    // every caller joins `${base}/<path>`, so an APP_URL ending in "/"
+    // advertised `https://host//oauth/authorize`. getIssuerIdentifier adds
+    // back exactly one slash, so the issuer is the same whichever way the
+    // operator wrote APP_URL. (lib/m365/config.ts normalizes the same way.)
+    return process.env.APP_URL.replace(/\/+$/, "");
   }
 
   // Check for forwarded headers from Next.js proxy
@@ -523,6 +570,15 @@ export function getIssuerIdentifier(req: express.Request): string {
  * away from the global 50mb body parser (see OAUTH_BODY_LIMIT).
  */
 export const OAUTH_SERVED_PREFIXES = ["/oauth", "/.well-known"] as const;
+
+/**
+ * Options every OAuth router is created with (./index.ts and each
+ * sub-router). `caseSensitive` so only the exact lowercase paths the metadata
+ * advertises route: Express's default would also route `/OAuth/Authorize`,
+ * which a path-matching gate in front of the gateway may not recognize as the
+ * same endpoint. See the comment on the router in ./index.ts.
+ */
+export const oauthRouterOptions = Object.freeze({ caseSensitive: true });
 
 /** Whole-segment prefix test for the paths above. */
 export function isOAuthServedPath(path: string): boolean {
@@ -876,4 +932,16 @@ export function securityHeaders(
   }
 
   next();
+}
+
+/**
+ * Control characters, format characters (bidi overrides, zero-width marks) and
+ * line separators. Removed from display text that a caller chooses, so it cannot
+ * reorder or hide what an approver reads.
+ */
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/** Strip unprintable characters and trim. Shared by DCR and CIMD client names. */
+export function stripUnprintableText(value: string): string {
+  return value.replace(UNPRINTABLE, "").trim();
 }

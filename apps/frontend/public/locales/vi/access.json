@@ -155,23 +155,21 @@
     "endpointFailed": "Không thể cập nhật ánh xạ endpoint",
     "gate": {
       "off": "Không áp dụng",
-      "noOauth": "Không tác dụng (OAuth đang tắt)",
-      "oauthOnly": "Chỉ người gọi qua OAuth",
+      "noAuth": "Không có tác dụng (OAuth và API key đều tắt)",
       "enforcing": "Đang áp dụng"
     },
     "scopeNote": "Một nhóm cấp hoặc từ chối toàn bộ một endpoint. Để cho một nhóm người dùng một tập công cụ hẹp hơn, hãy tuyển chọn một namespace thứ hai và xuất bản một endpoint thứ hai trên nó, rồi ánh xạ nhóm vào endpoint đó.",
     "sectionTitle": "Truy cập",
     "restrictedLabel": "Giới hạn theo nhóm truy cập",
-    "restrictedDescription": "Khi bật, một người dùng OAuth chỉ tới được endpoint này nếu họ là quản trị viên hoặc thuộc một nhóm đã ánh xạ vào nó. Được lưu riêng, không cùng phần còn lại của hộp thoại này. Áp dụng từ request tiếp theo; một luồng thông báo đã mở vẫn chạy đến khi ngắt kết nối, dù không cuộc gọi công cụ nào lọt qua được.",
+    "restrictedDescription": "Khi bật, người dùng OAuth, hoặc khóa API thông qua chủ sở hữu của nó, chỉ tới được endpoint này nếu người đó là quản trị viên hoặc thuộc một nhóm đã ánh xạ vào nó. Khóa không có chủ sở hữu sẽ bị từ chối. Được lưu riêng, không cùng phần còn lại của hộp thoại này. Áp dụng từ request tiếp theo, trừ việc thay đổi vai trò có thể mất tới một phút mới có hiệu lực; một luồng thông báo đã mở vẫn chạy đến khi ngắt kết nối, dù không cuộc gọi công cụ nào lọt qua được.",
     "restrictedUpdated": "Đã cập nhật quyền truy cập endpoint.",
     "restrictedUpdateFailed": "Không thể cập nhật quyền truy cập endpoint",
-    "noOauthWarning": "Endpoint này không chấp nhận người gọi qua OAuth, nên công tắc này hiện không có tác dụng. Nhóm truy cập chỉ kiểm soát người dùng OAuth; hãy bật OAuth cho endpoint này nếu bạn muốn công tắc có tác dụng.",
-    "apiKeysStillPass": "Endpoint này cũng chấp nhận API key, và các key đó không bị ảnh hưởng bởi nhóm truy cập. Công tắc chỉ thu hẹp người gọi qua OAuth; mọi người giữ API key vẫn tới được endpoint này.",
-    "noGroupsWarning": "Endpoint này bị giới hạn nhưng chưa có nhóm nào được ánh xạ vào nó, nên chỉ quản trị viên tới được.",
+    "noAuthWarning": "Endpoint này không chấp nhận người gọi qua OAuth lẫn API key, nên công tắc này hiện không có tác dụng. Hãy bật xác thực OAuth hoặc API key cho endpoint này nếu bạn muốn công tắc có tác dụng.",
+    "noGroupsWarning": "Endpoint này bị giới hạn nhưng chưa có nhóm nào được ánh xạ vào nó, nên chỉ quản trị viên, và khóa API thuộc sở hữu của quản trị viên, tới được.",
     "mappedGroupsLabel": "Các nhóm được tới endpoint này",
     "noMappedGroups": "Không có.",
     "memberCount": "({{count}} thành viên)",
     "manageLink": "Quản lý nhóm truy cập",
-    "apiKeyNote": "API key không bị ảnh hưởng bởi điều này. Một key do quản trị viên tạo và đã mang phạm vi theo từng endpoint của riêng nó."
+    "apiKeyNote": "Khóa API được xét theo chủ sở hữu của nó: nó chỉ tới được endpoint này nếu chủ sở hữu là quản trị viên hoặc thuộc một nhóm đã ánh xạ, dù khóa chỉ có phạm vi một endpoint hay dùng được cho mọi endpoint. Việc khóa toàn gateway có được chấp nhận ở đây hay không là công tắc riêng “Yêu cầu khóa API theo từng endpoint”."
   }
 }

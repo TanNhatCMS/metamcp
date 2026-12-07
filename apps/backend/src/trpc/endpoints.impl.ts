@@ -8,8 +8,11 @@ import {
   UpdateEndpointRequestSchema,
   UpdateEndpointResponseSchema,
 } from "@repo/zod-types";
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 
+import { clientSafeMessage } from "@/lib/client-safe-error";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import {
@@ -18,8 +21,26 @@ import {
   mcpServersRepository,
   namespacesRepository,
 } from "../db/repositories";
+import { endpointGateRepository } from "../db/repositories/endpoint-gate.repo";
+import { OwnershipRefusal } from "../db/repositories/ownership-invariant";
 import { EndpointsSerializer } from "../db/serializers";
 import { emitAdminEvent } from "../lib/audit/admin-event";
+import { AdminRuleRefusal, withAdminAuditTx } from "../lib/audit/admin-write";
+import {
+  describeUpdate,
+  ENDPOINT_UPDATE_FIELDS,
+} from "../lib/audit/before-state";
+import {
+  ENDPOINT_GATE_REFUSALS,
+  type EndpointGateRule,
+  endpointUpdateLoosensAccess,
+  isOwnRecentRestriction,
+  judgeEndpointAuthPosture,
+  judgeEndpointCreate,
+  judgeEndpointMove,
+} from "../lib/endpoint-namespace-gate";
+import { logRefusal } from "./refusal-log";
+import { topologyRemovalImplementations } from "./topology-removal.impl";
 
 const apiKeysRepository = new ApiKeysRepository();
 
@@ -34,12 +55,48 @@ const apiKeysRepository = new ApiKeysRepository();
 const DEFAULT_ENDPOINT_MAX_RATE = 600;
 const DEFAULT_ENDPOINT_MAX_RATE_SECONDS = 60;
 
+/**
+ * A refusal of the endpoint namespace gate (lib/endpoint-namespace-gate) as
+ * the coded error the change helpers answer with, after rolling back and
+ * recording one denied row naming the rule. Fixed sentences only.
+ */
+function gateRefusal(
+  rule: EndpointGateRule,
+  action: "endpoint.create" | "endpoint.update",
+  targetId: string | null,
+): AdminRuleRefusal {
+  const { code, message } = ENDPOINT_GATE_REFUSALS[rule];
+  return new AdminRuleRefusal(code, message, {
+    action,
+    target_type: "endpoint",
+    target_id: targetId,
+    detail: { rule },
+  });
+}
+
 export const endpointsImplementations = {
+  // removalImpact and remove: the leaf-only removal (topology-removal.impl).
+  ...topologyRemovalImplementations("endpoint"),
   create: async (
     input: z.infer<typeof CreateEndpointRequestSchema>,
     userId: string,
     actor?: AuditActor,
   ): Promise<z.infer<typeof CreateEndpointResponseSchema>> => {
+    // The companion-server option mints an endpoint-scoped API key directly in
+    // the repository, below, which bypasses apiKeys.create and every rule that
+    // procedure enforces on a key an admin-plane key asks for. So a request
+    // that authenticated with an admin-plane key, of either scope, may not ask
+    // for it: refused before any write, outside the try below because its
+    // catch would turn this into `success: false` inside an HTTP 200. A human
+    // administrator keeps the option, and an admin-plane caller that does not
+    // ask for it (the operator CLI passes createMcpServer false) is unaffected.
+    if (actor?.admin_plane && input.createMcpServer) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message:
+          "An admin-plane API key cannot create a companion MCP server, because that also creates an API key. Create the endpoint without createMcpServer.",
+      });
+    }
     try {
       // Check if endpoint name already exists (must be globally unique)
       const existingEndpoint = await endpointsRepository.findByName(input.name);
@@ -88,17 +145,15 @@ export const endpointsImplementations = {
         };
       }
 
-      // Enforce the restricted => require_scoped_api_key pairing at the source.
-      // `restricted` gates OAuth callers only; `require_scoped_api_key` gates
-      // API-key callers. A restricted endpoint that still admits unscoped
-      // (gateway-wide) keys is confined on one plane and wide open on the
-      // other, so the two only actually restrict an endpoint when set together.
-      // We force the scoped-key requirement on rather than rejecting, so asking
-      // for restriction can never silently leave the API-key path open.
+      // `restricted` and `require_scoped_api_key` are independent. Restricting
+      // an endpoint applies its access groups to OAuth sign-ins and to API keys
+      // by their owner (lib/endpoint-access-control), so it no longer needs to
+      // refuse gateway-wide keys to keep a key from outrunning its owner, and
+      // forcing the scoped-key requirement on would lock out every person's
+      // single gateway-wide key on exactly the endpoints groups exist for.
+      // Each is stored as the caller asked.
       const restricted = input.restricted ?? false;
-      const requireScopedApiKey = restricted
-        ? true
-        : (input.requireScopedApiKey ?? false);
+      const requireScopedApiKey = input.requireScopedApiKey ?? false;
 
       // A new endpoint gets a per-credential tool-call ceiling by default. When
       // the flag is on but no budget was supplied, fall back to a conservative
@@ -114,25 +169,102 @@ export const endpointsImplementations = {
 
       logger.info(input);
 
-      const result = await endpointsRepository.create({
-        name: input.name,
-        description: input.description,
-        namespace_uuid: input.namespaceUuid,
-        enable_api_key_auth: input.enableApiKeyAuth ?? true,
-        require_scoped_api_key: requireScopedApiKey,
-        restricted,
-        enable_max_rate: enableMaxRate,
-        enable_client_max_rate: input.enableClientMaxRate ?? false,
-        max_rate: maxRate,
-        max_rate_seconds: maxRateSeconds,
-        client_max_rate: input.clientMaxRate,
-        client_max_rate_seconds: input.clientMaxRateSeconds,
-        client_max_rate_strategy: input.clientMaxRateStrategy,
-        client_max_rate_strategy_key: input.clientMaxRateStrategyKey,
-        enable_oauth: input.enableOauth ?? true,
-        use_query_param_auth: input.useQueryParamAuth ?? false,
-        user_id: effectiveUserId,
-      });
+      // One transaction for every actor (an admin-plane key's also carries its
+      // audit row; a human's event is emitted after commit). Inside it, under
+      // the namespace lock, the endpoint namespace gate judges the create
+      // against the namespace's endpoints as they are now, so two writers
+      // cannot each see the other's endpoint missing. An endpoint is a
+      // publicly reachable MCP surface, so its creation and its auth posture
+      // (API-key gate, scoped-key requirement, OAuth) are the breadcrumbs that
+      // answer "when did this URL start existing, and did it ever require a
+      // credential". Never the bearer token the block below may embed in the
+      // companion MCP server.
+      const enableApiKeyAuth = input.enableApiKeyAuth ?? true;
+      const enableOauth = input.enableOauth ?? true;
+      const result = await withAdminAuditTx(
+        actor,
+        async (tx) => {
+          await endpointGateRepository.lockNamespaces(tx, [
+            input.namespaceUuid,
+          ]);
+          // The namespace as it is now, locked FOR SHARE: a public endpoint
+          // over a namespace that is private (or became private since the
+          // read above) is refused, and a namespace being made private waits
+          // for this endpoint to commit (ownership-invariant).
+          await endpointGateRepository.lockNamespaceForEndpoint(tx, {
+            namespaceUuid: input.namespaceUuid,
+            endpointIsPublic: isPublicEndpoint,
+            callerUserId: userId,
+          });
+          // The admin-plane auth rule, on the posture this create stores.
+          const authRule = judgeEndpointAuthPosture({
+            adminPlane: Boolean(actor?.admin_plane),
+            enableApiKeyAuth,
+            enableOauth,
+          });
+          if (authRule) throw gateRefusal(authRule, "endpoint.create", null);
+          const restrictedSibling =
+            await endpointGateRepository.restrictedSiblingExists(
+              tx,
+              input.namespaceUuid,
+            );
+          // Asked only when the admin-plane publish rule could apply.
+          const gatedSibling =
+            Boolean(actor?.admin_plane) && isPublicEndpoint && !restricted
+              ? await endpointGateRepository.gatedSiblingExists(
+                  tx,
+                  input.namespaceUuid,
+                )
+              : false;
+          const rule = judgeEndpointCreate({
+            restricted,
+            isPublic: isPublicEndpoint,
+            adminPlane: Boolean(actor?.admin_plane),
+            restrictedSibling,
+            gatedSibling,
+          });
+          if (rule) throw gateRefusal(rule, "endpoint.create", null);
+          return endpointsRepository.create(
+            {
+              name: input.name,
+              description: input.description,
+              namespace_uuid: input.namespaceUuid,
+              enable_api_key_auth: enableApiKeyAuth,
+              require_scoped_api_key: requireScopedApiKey,
+              restricted,
+              enable_max_rate: enableMaxRate,
+              enable_client_max_rate: input.enableClientMaxRate ?? false,
+              max_rate: maxRate,
+              max_rate_seconds: maxRateSeconds,
+              client_max_rate: input.clientMaxRate,
+              client_max_rate_seconds: input.clientMaxRateSeconds,
+              client_max_rate_strategy: input.clientMaxRateStrategy,
+              client_max_rate_strategy_key: input.clientMaxRateStrategyKey,
+              enable_oauth: enableOauth,
+              use_query_param_auth: input.useQueryParamAuth ?? false,
+              user_id: effectiveUserId,
+            },
+            tx,
+          );
+        },
+        (created) => ({
+          action: "endpoint.create",
+          target_type: "endpoint",
+          target_id: created.uuid,
+          detail: {
+            name: created.name,
+            namespace_uuid: input.namespaceUuid,
+            owner_user_id: effectiveUserId,
+            enable_api_key_auth: input.enableApiKeyAuth,
+            // The stored values, so a later "was this ever open" query is
+            // answered by the truth: whether the endpoint was restricted and
+            // whether it refused gateway-wide keys are two separate facts.
+            require_scoped_api_key: requireScopedApiKey,
+            restricted,
+            enable_oauth: input.enableOauth,
+          },
+        }),
+      );
 
       // Partial-success detail for the companion MCP server. The endpoint
       // itself is already committed by the time this block runs, so a failure
@@ -181,7 +313,7 @@ export const endpointsImplementations = {
             } catch (apiKeyError) {
               logger.error(
                 "Error getting API key for MCP server:",
-                apiKeyError,
+                describeDbError(apiKeyError),
               );
               // Do NOT fall through and create the server anyway. The endpoint
               // gates on an API key, so a server row carrying an empty bearer
@@ -190,7 +322,7 @@ export const endpointsImplementations = {
               // Since migration 0034 this is also the ONLY mint path here (the
               // branch that reused an existing key is gone, because no stored
               // key can be read back), so nothing else can supply the token.
-              mcpServerWarning = `The endpoint was created, but its companion MCP server was not: minting its API key failed (${apiKeyError instanceof Error ? apiKeyError.message : "unknown error"}). Create the MCP server manually, or retry with an API key you mint yourself.`;
+              mcpServerWarning = `The endpoint was created, but its companion MCP server was not: minting its API key failed (${clientSafeMessage(apiKeyError, "unknown error")}). Create the MCP server manually, or retry with an API key you mint yourself.`;
             }
           }
 
@@ -208,39 +340,15 @@ export const endpointsImplementations = {
             });
           }
         } catch (mcpError) {
-          logger.error("Error creating MCP server:", mcpError);
+          logger.error("Error creating MCP server:", describeDbError(mcpError));
           // The endpoint stands — the companion server is a convenience, and
           // rolling back the primary resource because a convenience failed
           // would be the worse trade. But the caller is told, because a
           // silently absent MCP server is indistinguishable from one they
           // simply cannot find.
-          mcpServerWarning = `The endpoint was created, but its companion MCP server was not: ${mcpError instanceof Error ? mcpError.message : "unknown error"}.`;
+          mcpServerWarning = `The endpoint was created, but its companion MCP server was not: ${clientSafeMessage(mcpError, "unknown error")}.`;
         }
       }
-
-      // An endpoint is a publicly reachable MCP surface, so its creation and
-      // its auth posture (API-key gate, scoped-key requirement, OAuth) are
-      // the breadcrumbs that answer "when did this URL start existing, and
-      // did it ever require a credential". Never the bearer token the block
-      // above may have embedded in the companion MCP server.
-      emitAdminEvent(actor, {
-        action: "endpoint.create",
-        target_type: "endpoint",
-        target_id: result.uuid,
-        detail: {
-          name: result.name,
-          namespace_uuid: input.namespaceUuid,
-          owner_user_id: effectiveUserId,
-          enable_api_key_auth: input.enableApiKeyAuth,
-          // The enforced values, not the raw input: restriction forces the
-          // scoped-key requirement on, and the audit row records what actually
-          // took effect so a later "was this ever open" query is answered by
-          // the truth, not by what the caller asked for.
-          require_scoped_api_key: requireScopedApiKey,
-          restricted,
-          enable_oauth: input.enableOauth,
-        },
-      });
 
       return {
         success: true as const,
@@ -249,11 +357,21 @@ export const endpointsImplementations = {
         ...(mcpServerWarning ? { warning: mcpServerWarning } : {}),
       };
     } catch (error) {
-      logger.error("Error creating endpoint:", error);
+      // A coded refusal (the namespace gate, the change budget) reaches the
+      // caller as itself, never as `success: false` inside an HTTP 200, which
+      // a caller's tooling cannot tell from an unknown outcome.
+      if (error instanceof TRPCError) throw error;
+      if (error instanceof OwnershipRefusal) {
+        logRefusal(error, "an endpoint create");
+        return {
+          success: false as const,
+          message: clientSafeMessage(error),
+        };
+      }
+      logger.error("Error creating endpoint:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -272,7 +390,7 @@ export const endpointsImplementations = {
         message: "Endpoints retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching endpoints:", error);
+      logger.error("Error fetching endpoints:", describeDbError(error));
       return {
         success: false as const,
         data: [],
@@ -293,7 +411,7 @@ export const endpointsImplementations = {
         message: "Endpoints retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching all endpoints:", error);
+      logger.error("Error fetching all endpoints:", describeDbError(error));
       return {
         success: false as const,
         data: [],
@@ -335,7 +453,7 @@ export const endpointsImplementations = {
         message: "Endpoint retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching endpoint:", error);
+      logger.error("Error fetching endpoint:", describeDbError(error));
       return {
         success: false as const,
         message: "Failed to fetch endpoint",
@@ -393,11 +511,10 @@ export const endpointsImplementations = {
         message: "Endpoint deleted successfully",
       };
     } catch (error) {
-      logger.error("Error deleting endpoint:", error);
+      logger.error("Error deleting endpoint:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -469,65 +586,177 @@ export const endpointsImplementations = {
         };
       }
 
-      // A restricted endpoint must keep rejecting unscoped API keys, the same
-      // pairing enforced on create and at the restricted toggle. `restricted`
-      // is not editable through this form (it has its own tRPC procedure and
-      // audit event), so the endpoint's stored value is authoritative: an edit
-      // that tries to turn require_scoped_api_key off while the endpoint is
-      // restricted would re-open the API-key path the restriction exists to
-      // close, so it is forced back on here rather than obeyed.
-      const requireScopedApiKey =
-        existingEndpoint.restricted === true ? true : input.requireScopedApiKey;
-
-      const result = await endpointsRepository.update({
-        uuid: input.uuid,
-        name: input.name,
-        description: input.description,
-        namespace_uuid: input.namespaceUuid,
-        enable_api_key_auth: input.enableApiKeyAuth,
-        require_scoped_api_key: requireScopedApiKey,
-        enable_max_rate: input.enableMaxRate ?? false,
-        enable_client_max_rate: input.enableClientMaxRate ?? false,
-        max_rate: input.maxRate,
-        max_rate_seconds: input.maxRateSeconds,
-        client_max_rate: input.clientMaxRate,
-        client_max_rate_seconds: input.clientMaxRateSeconds,
-        client_max_rate_strategy: input.clientMaxRateStrategy,
-        client_max_rate_strategy_key: input.clientMaxRateStrategyKey,
-        enable_oauth: input.enableOauth,
-        use_query_param_auth: input.useQueryParamAuth,
-      });
+      // `restricted` is not editable through this form (it has its own tRPC
+      // procedure and audit event), and `require_scoped_api_key` is stored as
+      // submitted whether or not the endpoint is restricted: the two are
+      // independent, because groups govern API keys by their owner and a
+      // restricted endpoint has to keep accepting each member's gateway-wide
+      // key (lib/endpoint-access-control).
+      const requireScopedApiKey = input.requireScopedApiKey;
 
       // The auth-posture fields are carried for the same reason as on create:
       // turning `enable_api_key_auth` off on a live endpoint opens it to the
       // internet, and that has to be attributable to a person and a moment.
-      emitAdminEvent(actor, {
-        action: "endpoint.update",
-        target_type: "endpoint",
-        target_id: result.uuid,
-        detail: {
-          name: result.name,
-          namespace_uuid: input.namespaceUuid,
-          enable_api_key_auth: input.enableApiKeyAuth,
-          // The enforced value, not the raw input: an attempt to unset this on
-          // a restricted endpoint is coerced back on above, and the audit row
-          // records what actually took effect.
-          require_scoped_api_key: requireScopedApiKey,
-          enable_oauth: input.enableOauth,
+      // One transaction for every actor; for an admin-plane key it also holds
+      // the audit row.
+      //
+      // The namespace gate: the update always writes namespace_uuid, so it is
+      // judged as a move whenever the endpoint's namespace as locked differs
+      // from the one requested. Both namespaces are locked (sorted) before the
+      // endpoint row is re-read FOR UPDATE; an endpoint that moved since the
+      // read above is refused as changed, to be retried, rather than moved
+      // back by a write built on a stale read.
+      const fromNamespace = existingEndpoint.namespace_uuid;
+      const { updated: result } = await withAdminAuditTx(
+        actor,
+        async (tx) => {
+          await endpointGateRepository.lockNamespaces(tx, [
+            fromNamespace,
+            input.namespaceUuid,
+          ]);
+          const locked = await endpointGateRepository.lockEndpoint(
+            tx,
+            input.uuid,
+          );
+          if (
+            !locked ||
+            locked.namespace_uuid.toLowerCase() !== fromNamespace.toLowerCase()
+          ) {
+            throw gateRefusal(
+              "endpoint_changed",
+              "endpoint.update",
+              input.uuid,
+            );
+          }
+          // The admin-plane auth rule, on the posture the write leaves: a flag
+          // the request does not carry keeps the value stored on the locked
+          // row, so an update that leaves both off is refused too.
+          const authRule = judgeEndpointAuthPosture({
+            adminPlane: Boolean(actor?.admin_plane),
+            enableApiKeyAuth:
+              input.enableApiKeyAuth ?? locked.row.enable_api_key_auth,
+            enableOauth: input.enableOauth ?? locked.row.enable_oauth,
+          });
+          if (authRule) {
+            throw gateRefusal(authRule, "endpoint.update", input.uuid);
+          }
+          const isMove =
+            locked.namespace_uuid.toLowerCase() !==
+            input.namespaceUuid.toLowerCase();
+          if (isMove) {
+            const isPublic = locked.user_id === null;
+            // The namespace the endpoint moves to, as it is now, locked FOR
+            // SHARE after the endpoint row; the owner is the locked row's.
+            await endpointGateRepository.lockNamespaceForEndpoint(tx, {
+              namespaceUuid: input.namespaceUuid,
+              endpointIsPublic: isPublic,
+              callerUserId: userId,
+            });
+            const restrictedSibling =
+              await endpointGateRepository.restrictedSiblingExists(
+                tx,
+                input.namespaceUuid,
+                input.uuid,
+              );
+            const gatedSibling =
+              Boolean(actor?.admin_plane) && isPublic && !locked.restricted
+                ? await endpointGateRepository.gatedSiblingExists(
+                    tx,
+                    input.namespaceUuid,
+                    input.uuid,
+                  )
+                : false;
+            // The source side, asked only when an admin-plane key moves a
+            // restricted endpoint: does the namespace it leaves stay guarded?
+            const sourceRestrictedSibling =
+              Boolean(actor?.admin_plane) && locked.restricted
+                ? await endpointGateRepository.restrictedSiblingExists(
+                    tx,
+                    locked.namespace_uuid,
+                    input.uuid,
+                  )
+                : false;
+            const rule = judgeEndpointMove({
+              restricted: locked.restricted,
+              isPublic,
+              adminPlane: Boolean(actor?.admin_plane),
+              restrictedSibling,
+              gatedSibling,
+              sourceRestrictedSibling,
+              rollbackEligible: isOwnRecentRestriction(
+                locked,
+                actor?.admin_plane?.key_uuid ?? null,
+              ),
+            });
+            if (rule) throw gateRefusal(rule, "endpoint.update", input.uuid);
+          }
+          const updated = await endpointsRepository.update(
+            {
+              uuid: input.uuid,
+              name: input.name,
+              description: input.description,
+              namespace_uuid: input.namespaceUuid,
+              enable_api_key_auth: input.enableApiKeyAuth,
+              require_scoped_api_key: requireScopedApiKey,
+              enable_max_rate: input.enableMaxRate ?? false,
+              enable_client_max_rate: input.enableClientMaxRate ?? false,
+              max_rate: input.maxRate,
+              max_rate_seconds: input.maxRateSeconds,
+              client_max_rate: input.clientMaxRate,
+              client_max_rate_seconds: input.clientMaxRateSeconds,
+              client_max_rate_strategy: input.clientMaxRateStrategy,
+              client_max_rate_strategy_key: input.clientMaxRateStrategyKey,
+              enable_oauth: input.enableOauth,
+              use_query_param_auth: input.useQueryParamAuth,
+            },
+            tx,
+          );
+          // A restriction a key made over the old namespace is not one it may
+          // roll back over the new one (migration 0047).
+          if (isMove) {
+            await endpointGateRepository.clearRestrictionKey(tx, input.uuid);
+          }
+          return { updated, previous: locked.row };
         },
-      });
-
+        ({ updated, previous }) => ({
+          action: "endpoint.update",
+          target_type: "endpoint",
+          target_id: updated.uuid,
+          detail: {
+            name: updated.name,
+            namespace_uuid: input.namespaceUuid,
+            enable_api_key_auth: input.enableApiKeyAuth,
+            require_scoped_api_key: requireScopedApiKey,
+            enable_oauth: input.enableOauth,
+            // Whether the write opened the endpoint, from the locked row and
+            // the row written: what the change budget classes the update by.
+            access_loosened: endpointUpdateLoosensAccess(previous, updated),
+            // The previous and new value of every field this write changed
+            // (a move included, as `namespace_uuid`), read under the
+            // endpoint's row lock.
+            ...describeUpdate(previous, updated, ENDPOINT_UPDATE_FIELDS),
+          },
+        }),
+      );
       return {
         success: true as const,
         data: EndpointsSerializer.serializeEndpoint(result),
         message: "Endpoint updated successfully",
       };
     } catch (error) {
-      logger.error("Error updating endpoint:", error);
+      // See create: a coded refusal reaches the caller as itself.
+      if (error instanceof TRPCError) throw error;
+      if (error instanceof OwnershipRefusal) {
+        logRefusal(error, "an endpoint update");
+        return {
+          success: false as const,
+          message: clientSafeMessage(error),
+        };
+      }
+      logger.error("Error updating endpoint:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },

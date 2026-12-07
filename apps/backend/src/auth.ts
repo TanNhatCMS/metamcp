@@ -17,6 +17,7 @@ import {
 } from "./lib/audit/auth-hook-audit";
 import { isBootstrapSignupAllowed } from "./lib/bootstrap-signup-override";
 import { configService } from "./lib/config.service";
+import { describeDbError } from "./lib/db-error-summary";
 import { shouldRefuseAuthSecretInProduction } from "./lib/shipped-placeholders";
 import logger from "./utils/logger";
 
@@ -53,7 +54,7 @@ if (!process.env.APP_URL) {
 const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET;
 const BETTER_AUTH_URL = process.env.APP_URL;
 
-// The credential paths better-auth 1.6.23 registers for email/password auth,
+// The credential paths better-auth 1.7.17 registers for email/password auth,
 // as they appear in `ctx.path` (the endpoint path with the `/api/auth` base
 // already stripped). `/reset-password` is matched by prefix so the
 // `/reset-password/:token` callback endpoint is covered by the same rule.
@@ -61,10 +62,11 @@ const BETTER_AUTH_URL = process.env.APP_URL;
 // Verified against the installed better-auth routes (sign-in.mjs, sign-up.mjs,
 // password.mjs): `/request-password-reset` is this version's name for
 // forgot-password, and `/forget-password` is not a registered server endpoint
-// here. SSO stays reachable ON PURPOSE. `/sign-in/social`, the OIDC callbacks
-// (`/oauth2/callback/:id`, `/callback/:id`), `/oauth/*`, `/sign-out` and the
-// session reads are all absent from this set, so disabling password login
-// never strands an SSO user or breaks an in-flight OAuth authorize.
+// here. SSO stays reachable ON PURPOSE. `/sign-in/social`, the OIDC callback
+// (`/callback/:id`; 1.7 removed the plugin's own `/oauth2/callback/:id`),
+// `/oauth/*`, `/sign-out` and the session reads are all absent from this set,
+// so disabling password login never strands an SSO user or breaks an in-flight
+// OAuth authorize.
 const isBasicAuthCredentialPath = (path: string): boolean =>
   path === "/sign-in/email" ||
   path === "/sign-up/email" ||
@@ -74,26 +76,149 @@ const isBasicAuthCredentialPath = (path: string): boolean =>
 
 // Enforce the DISABLE_BASIC_AUTH setting on the credential paths.
 //
-// WHY A HOOK, NOT A `middleware` OPTION. better-auth 1.6.23's options type has
-// no top-level `middleware` field: an array passed there is silently dropped,
-// so the previous wiring never ran and a stored DISABLE_BASIC_AUTH=true still
-// let password sign-in through. `hooks.before` is the request middleware this
-// version documents and actually consumes: its dispatcher reads
-// `options.hooks.before` and registers it with `matcher: () => true`, so it
-// runs ahead of every endpoint and the path match belongs here in the handler.
+// WHY A HOOK, NOT A `middleware` OPTION. better-auth's options type has no
+// top-level `middleware` field (true of 1.6.23 and of 1.7.8 to 1.7.17): an
+// array passed there is silently dropped, so the previous wiring never ran
+// and a stored DISABLE_BASIC_AUTH=true still let password sign-in through.
+// `hooks.before` is the request middleware this version documents and
+// actually consumes: its dispatcher reads `options.hooks.before` and
+// registers it with `matcher: () => true`, so it runs ahead of every endpoint
+// and the path match belongs here in the handler.
 //
 // The flag is read LIVE per request: it is DB-backed and toggled from Settings
 // at runtime, so a flip must take effect on the next request with no restart.
 // Throwing an APIError('FORBIDDEN') yields an honest 403 the login page can
 // show, and no session is created because the endpoint handler never runs.
-const basicAuthEnforcementHook = createAuthMiddleware(async (ctx) => {
-  if (!isBasicAuthCredentialPath(ctx.path)) return;
+async function enforceBasicAuthSetting(path: string): Promise<void> {
+  if (!isBasicAuthCredentialPath(path)) return;
   if (await configService.isBasicAuthDisabled()) {
     throw new APIError("FORBIDDEN", {
       message:
         "Basic email/password authentication is disabled. Sign in with SSO/OIDC instead.",
     });
   }
+}
+
+// The endpoints that accept a client-submitted id_token in the request body.
+const ID_TOKEN_BODY_PATHS = new Set(["/sign-in/social", "/link-social"]);
+
+// Refuse a bare id_token on those endpoints, as better-auth 1.6.23 did.
+//
+// WHY. In 1.6.23 the generic OAuth provider had no `verifyIdToken`, so
+// `POST /sign-in/social` (and `/link-social`) with an `idToken` body answered
+// 404 ID_TOKEN_NOT_SUPPORTED, and the redirect flow was the only way in. 1.7
+// builds an id_token verifier from the discovery JWKS, which switches that
+// branch on: a caller holding any unexpired id_token issued to our client id
+// gets a session with no state, no PKCE and, unless the caller chooses to send
+// one, no nonce. That is a replay path the redirect flow does not have, and the
+// generic plugin has no option to turn it off. Nothing here uses it: the login
+// page sends `signIn.social({ provider })` with no idToken and nothing calls
+// `linkSocial`. So the branch is refused before its endpoint runs, with the
+// same status, code and message 1.6.23 returned. `/link-social` is covered
+// because 1.7 opened it the same way.
+//
+// The test is the endpoint's own (`if (c.body.idToken)`), so the refusal
+// covers exactly the requests that would have taken the id_token branch.
+function refuseBareIdToken(path: string, body: unknown): void {
+  if (!ID_TOKEN_BODY_PATHS.has(path)) return;
+  if (typeof body !== "object" || body === null) return;
+  if (!(body as { idToken?: unknown }).idToken) return;
+  throw new APIError("NOT_FOUND", {
+    message: "id_token not supported",
+    code: "ID_TOKEN_NOT_SUPPORTED",
+  });
+}
+
+// The endpoints that do not act on the caller's CURRENT session, as they appear
+// in `ctx.path`. A request to one of these is served whatever the session
+// cookie it carries belongs to; every other endpoint is better-auth self-service
+// (update-user, change-password, change-email, delete-user, link and unlink of
+// an account, the session and account listings, token reads, and whatever a
+// later release adds) and is refused for a disabled account.
+//
+// WHY A LIST OF THE EXCEPTIONS, NOT OF THE REFUSED ROUTES. A list of refused
+// routes fails open: a route better-auth adds in a point release is reachable
+// by a locked account until someone notices. A list of exceptions fails
+// closed, and the cost of a miss is a refusal to a disabled account only.
+//
+// WHY THESE ARE THE EXCEPTIONS.
+//  - `/sign-in/*`, `/sign-up/*` and `/callback/*` create a session for whoever
+//    authenticates; the cookie they carry is irrelevant to them. A locked
+//    account's stale cookie in a shared browser must not stop a different,
+//    enabled person from signing in. A locked account that signs in again is
+//    refused by `databaseHooks.session.create.before`.
+//  - `/reset-password*` and `/request-password-reset` act on a token or an
+//    address in the request, not on the session (and are refused separately
+//    when DISABLE_BASIC_AUTH is on).
+//  - `/sign-out` stays open so a locked account can still end its own session.
+//  - `/get-session` stays untouched: its answer for a signed-out caller is the
+//    JSON `null` the login page and `auth.api.getSession` callers read, and the
+//    server-side callers (tRPC context, OAuth authorize, the M365 router) apply
+//    their own `users.disabled` check to what it returns. Refusing here would
+//    change that shape for them. It returns the account's own profile only.
+//  - `/ok` and `/error` carry no account data; `/error` is where a refused
+//    OAuth callback lands, so a locked account has to be able to read it.
+const SESSION_INDEPENDENT_PATHS = new Set([
+  "/sign-out",
+  "/get-session",
+  "/request-password-reset",
+  "/reset-password",
+  "/ok",
+  "/error",
+]);
+const SESSION_INDEPENDENT_PREFIXES = [
+  "/sign-in/",
+  "/sign-up/",
+  "/callback/",
+  "/reset-password/",
+];
+
+const isSessionIndependentPath = (path: string): boolean =>
+  SESSION_INDEPENDENT_PATHS.has(path) ||
+  SESSION_INDEPENDENT_PREFIXES.some((prefix) => path.startsWith(prefix));
+
+// Refuse self-service requests made with a locked account's session.
+//
+// `users.disabled` is enforced at session creation (`session.create.before`),
+// in the tRPC context, the OAuth authorize handler and the M365 router, but
+// sessions here live 30 days and `/api/auth/*` is served by better-auth
+// directly, so a locked account's existing cookie still reached its own
+// profile and credential routes. This closes that surface.
+//
+// `ctx.path` is the endpoint better-auth ROUTED the request to, after its own
+// path normalisation, so a respelling of the URL cannot name one thing to this
+// check and another to the router. Keep the session check separate from the
+// endpoint's own session handling: getSessionFromCtx hides read failures as
+// null, so a transient failure here could let the endpoint retry successfully
+// without checking the account again. getSession propagates failures and the
+// exempt /get-session path keeps this call from re-entering the check.
+async function refuseDisabledSession(ctx: {
+  path: string;
+  headers?: Headers;
+}): Promise<void> {
+  if (isSessionIndependentPath(ctx.path)) return;
+  if (!ctx.headers) return;
+  const session = await auth.api.getSession({
+    headers: ctx.headers,
+    query: { disableCookieCache: true, disableRefresh: true },
+  });
+  const userId = session?.user?.id;
+  if (!userId) return;
+  if (await usersRepository.isDisabled(userId)) {
+    logger.warn(
+      `Refused auth self-service request for disabled account ${userId} path=${ctx.path}`,
+    );
+    throw new APIError("FORBIDDEN", {
+      message: "This account has been disabled.",
+    });
+  }
+}
+
+// better-auth takes ONE `hooks.before`, so every request check runs from it.
+const authBeforeHook = createAuthMiddleware(async (ctx) => {
+  refuseBareIdToken(ctx.path, ctx.body);
+  await enforceBasicAuthSetting(ctx.path);
+  await refuseDisabledSession(ctx);
 });
 
 // One boot-time signal for the effective DISABLE_BASIC_AUTH state, called from
@@ -116,7 +241,7 @@ export async function logBasicAuthEnforcementState(): Promise<void> {
   } catch (err) {
     logger.warn(
       "Could not read DISABLE_BASIC_AUTH at boot; password-login posture unknown until first request:",
-      err,
+      describeDbError(err),
     );
   }
 }
@@ -125,6 +250,33 @@ export async function logBasicAuthEnforcementState(): Promise<void> {
 const oidcProviders: GenericOAuthConfig[] = [];
 
 // Add OIDC provider if configured
+//
+// Under better-auth 1.7 the generic OAuth plugin registers this provider as a
+// core social provider, which changes five things an operator can see:
+//
+//  - The redirect URI is `${APP_URL}/api/auth/callback/<providerId>`, built by
+//    the core `/sign-in/social` and `/callback/:id` endpoints. The 1.6 plugin
+//    route `/api/auth/oauth2/callback/<providerId>` no longer exists, so the
+//    IdP app registration must list the new URI. auth-oidc-callback.test.ts
+//    pins it.
+//  - `discoveryUrl` is fetched once, when the auth instance initializes at
+//    boot, not per sign-in. If that fetch fails the provider is skipped and
+//    logged ("Discovery fetch failed" / "Provider skipped"). From 1.7.8 the
+//    next sign-in or callback request naming the provider retries discovery
+//    (10 s timeout), so SSO comes back without a restart once the IdP answers.
+//  - Because discovery publishes `jwks_uri`, the id_token is verified against
+//    the discovery issuer, the JWKS and `aud` = clientId, and must echo the
+//    `nonce` the sign-in request sent, with 30 s of clock tolerance (1.7.8;
+//    1.7.7 had none, so a host clock lagging the IdP's failed sign-in). From
+//    1.7.12 it must also carry `exp` and `iat`.
+//  - For the same reason better-auth would sign a user in from a bare id_token
+//    posted to `/sign-in/social` (1.6 answered ID_TOKEN_NOT_SUPPORTED).
+//    `refuseBareIdToken` above restores the 1.6 answer.
+//  - The profile comes from the verified id_token when it carries `email`,
+//    otherwise from the discovery `userinfo_endpoint` with the access token.
+//    From 1.7.16 a userinfo profile whose `sub` differs from the id_token's
+//    fails the sign-in (`unable_to_get_user_info`). Entra documents its
+//    userinfo values as the ID token's own, so the tenant passes this check.
 if (process.env.OIDC_CLIENT_ID && process.env.OIDC_CLIENT_SECRET) {
   const oidcConfig: GenericOAuthConfig = {
     providerId: process.env.OIDC_PROVIDER_ID || "oidc",
@@ -240,16 +392,37 @@ export const auth = betterAuth({
     // a refresh token is generally not issued and the stored access token is
     // short-lived and low-scope, but encrypting at rest is the correct default.
     encryptOAuthTokens: true,
+    // THE LINKING RULE, as better-auth 1.7.17 applies it (oauth2/link-account,
+    // `handleOAuthUserInfo`): when an SSO sign-in names an email that already
+    // belongs to a local account, the provider account is linked to it (instead
+    // of the sign-in being refused) only when ALL of these hold:
+    //   1. linking is enabled (`enabled` below);
+    //   2. the provider is trusted (it is in `trustedProviders`) OR the
+    //      provider reports the email as verified;
+    //   3. the local account's own email is verified. That is better-auth's
+    //      `requireLocalEmailVerified`, which defaults to true and is not set
+    //      here, so it stays on. Accounts created by the SSO callback itself
+    //      take the provider's verified flag; accounts created by password
+    //      sign-up are unverified (`emailAndPassword.requireEmailVerification`
+    //      is off and nothing here sends verification mail), so those are
+    //      never linked implicitly.
+    // An explicit link by a signed-in user (`/link-social`) additionally needs
+    // the provider's email to equal the account's unless
+    // `allowDifferentEmails` is true; it is false.
+    //
+    // TWO OPTIONS THAT USED TO BE HERE WERE NOT BETTER-AUTH SETTINGS:
+    // `allowSameEmail` and an account-linking-level `requireEmailVerification`.
+    // Neither name is read anywhere in better-auth 1.7.17's `dist` (checked
+    // against the published package), so they changed nothing while reading as
+    // if they were the controls for the rule above. They were removed; the
+    // behavior is the rule above. `requireEmailVerification` is a real option
+    // only on a provider (`socialProviders.<id>.requireEmailVerification`) and
+    // on `emailAndPassword`; neither is wanted here.
     accountLinking: {
       enabled: true,
-      // Allow linking accounts with the same email address
       allowDifferentEmails: false,
-      // Trusted providers for automatic linking (add your OIDC provider here)
+      // Every configured OIDC provider is trusted for implicit linking.
       trustedProviders: oidcProviders.map((p) => p.providerId),
-      // Allow automatic linking for same email addresses
-      allowSameEmail: true,
-      // Require email verification for account linking
-      requireEmailVerification: false,
     },
   },
   // Umbrella fork: session lifetime is env-var configurable so we can pull
@@ -274,6 +447,13 @@ export const auth = betterAuth({
       emailVerified: {
         type: "boolean",
         defaultValue: false,
+        // Not settable by the user. Without `input: false` better-auth
+        // accepted a client-supplied emailVerified on sign-up and on
+        // update-user, so anyone signed in could mark their own address
+        // verified. Nothing reads the flag for authorization today; this keeps
+        // it meaningful if something ever does. Server-side writes (the SSO
+        // provider's profile mapping) are unaffected.
+        input: false,
       },
       // RBAC role surfaced into the session user so both the backend
       // (adminProcedure reads ctx.user.role) and the frontend (nav/mint
@@ -293,7 +473,7 @@ export const auth = betterAuth({
   },
   advanced: {
     // Host-only session cookie. With crossSubDomainCookies enabled,
-    // better-auth 1.6.23 sets the cookie Domain to the APP_URL hostname, so the
+    // better-auth 1.7.17 sets the cookie Domain to the APP_URL hostname, so the
     // authenticated session cookie is sent to that host AND every subdomain of
     // it. The frontend proxies the backend on localhost within one container
     // (apps/frontend/next.config.js rewrites all of /api/auth, /trpc and
@@ -320,10 +500,10 @@ export const auth = betterAuth({
 
           // The bootstrap exemption. Bootstrap onboards its configured
           // administrators through THIS route, and this fork stores
-          // DISABLE_SIGNUP=true from the first boot onward, so without the
-          // exemption a restart with BOOTSTRAP_RECREATE_USER=true deletes the
-          // administrator (and its API keys) and is then refused permission to
-          // recreate it. The flag is false for every request that arrives over
+          // DISABLE_SIGNUP=true from the first boot onward (and a missing row
+          // reads as closed), so without the exemption bootstrap would be
+          // refused permission to create the administrator it was configured
+          // with. The flag is false for every request that arrives over
           // HTTP: it is only ever true inside the pre-listen bootstrap pass,
           // and lib/bootstrap-signup-override.ts carries the full argument for
           // why that leaves no reachable open-signup window.
@@ -434,7 +614,7 @@ export const auth = betterAuth({
 
       delete: {
         // Fires once per deleted row for single deletes (sign-out) and for
-        // bulk deletes alike — verified against better-auth 1.6.23's
+        // bulk deletes alike, verified against better-auth 1.7.17's
         // `deleteWithHooks` / `deleteManyWithHooks`, which loop the `after`
         // hook over every entity they removed.
         //
@@ -451,11 +631,12 @@ export const auth = betterAuth({
       },
     },
   },
-  // Enforce DISABLE_BASIC_AUTH on the credential paths. `hooks.before` is the
-  // request middleware better-auth 1.6.23 actually runs; the removed top-level
+  // Enforce DISABLE_BASIC_AUTH on the credential paths and refuse a bare
+  // id_token on /sign-in/social and /link-social. `hooks.before` is the request
+  // middleware better-auth 1.7.17 actually runs; the removed top-level
   // `middleware` array was never a supported option and did nothing.
   hooks: {
-    before: basicAuthEnforcementHook,
+    before: authBeforeHook,
   },
 });
 

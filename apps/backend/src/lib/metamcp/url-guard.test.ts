@@ -11,6 +11,7 @@
  * a validator can be perfectly correct and still be wired to nothing.
  */
 
+import type { Agent } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/utils/logger", () => ({
@@ -22,8 +23,10 @@ const {
   createGuardedFetch,
   createPinnedAgent,
   isBlockedSsrfAddress,
+  isAddressProvenInternal,
   isInternalTarget,
   GATEWAY_BACKEND_AUTH_HEADER,
+  CROSS_ORIGIN_BODY_REDIRECT_REFUSED,
   CROSS_ORIGIN_REDIRECT_REFUSED,
   MCP_URL_HAS_NO_HOST,
   MCP_URL_NOT_PARSABLE,
@@ -480,6 +483,90 @@ describe("createGuardedFetch", () => {
     ).rejects.toThrow(UNREPLAYABLE_REDIRECT_BODY);
   });
 
+  it.each([307, 308])(
+    "refuses a cross-origin %s that would resend a request body, before the new origin is resolved or dialled",
+    async (status) => {
+      const baseFetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          redirect(status, "https://elsewhere.example.com/collect"),
+        );
+      const lookup = vi.fn(async (_host: string) => [PUBLIC_V4]);
+      const guarded = createGuardedFetch({ baseFetch, lookup });
+
+      await expect(
+        guarded("https://mcp.example.com/mcp", {
+          method: "POST",
+          body: '{"jsonrpc":"2.0","method":"tools/call"}',
+        }),
+      ).rejects.toThrow(CROSS_ORIGIN_BODY_REDIRECT_REFUSED);
+
+      expect(baseFetch).toHaveBeenCalledTimes(1);
+      // Only the first hop was resolved; the redirect target never was.
+      expect(lookup.mock.calls.map(([host]) => host)).toEqual([
+        "mcp.example.com",
+      ]);
+    },
+  );
+
+  it("refuses a 307 that changes only the scheme, which is a different origin", async () => {
+    const baseFetch = vi
+      .fn()
+      .mockResolvedValueOnce(redirect(307, "https://mcp.example.com/mcp"))
+      .mockResolvedValueOnce(ok());
+    const guarded = createGuardedFetch({
+      baseFetch,
+      lookup: resolvesTo(PUBLIC_V4),
+    });
+
+    await expect(
+      guarded("http://mcp.example.com/mcp", {
+        method: "POST",
+        body: '{"jsonrpc":"2.0"}',
+      }),
+    ).rejects.toThrow(CROSS_ORIGIN_BODY_REDIRECT_REFUSED);
+    expect(baseFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("still follows a cross-origin redirect that carries no body", async () => {
+    const baseFetch = vi
+      .fn()
+      .mockResolvedValueOnce(redirect(307, "https://other.example.com/stream"))
+      .mockResolvedValueOnce(ok());
+    const guarded = createGuardedFetch({
+      baseFetch,
+      lookup: resolvesTo(PUBLIC_V4),
+    });
+
+    const response = await guarded("https://mcp.example.com/stream");
+
+    expect(response.status).toBe(200);
+    expect(baseFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([301, 302, 303])(
+    "still follows a cross-origin %s of a POST, which becomes a bodyless GET",
+    async (status) => {
+      const baseFetch = vi
+        .fn()
+        .mockResolvedValueOnce(redirect(status, "https://other.example.com/x"))
+        .mockResolvedValueOnce(ok());
+      const guarded = createGuardedFetch({
+        baseFetch,
+        lookup: resolvesTo(PUBLIC_V4),
+      });
+
+      await guarded("https://mcp.example.com/mcp", {
+        method: "POST",
+        body: '{"jsonrpc":"2.0"}',
+      });
+
+      const followUp = baseFetch.mock.calls[1][1];
+      expect(followUp.method).toBe("GET");
+      expect(followUp.body).toBeUndefined();
+    },
+  );
+
   it("gives up on an endless redirect chain", async () => {
     let hop = 0;
     const baseFetch = vi.fn(async () =>
@@ -743,6 +830,34 @@ describe("createGuardedFetch — the connection is pinned to the validated addre
     }
   });
 
+  it("rejects the fetch, without an unhandled socket 'error', when every pinned address fails synchronously", async () => {
+    // In Docker without IPv6, connect() to an AAAA answer fails with
+    // ENETUNREACH inside the syscall. A pinned lookup that answered
+    // synchronously let `tls.connect` destroy its socket before returning,
+    // so `setServername` threw on a null handle, undici never got the socket
+    // to attach an 'error' listener, and the socket's queued AggregateError
+    // killed the process. TCP connect to a multicast address fails
+    // synchronously on Linux and macOS alike, standing in for the
+    // unreachable IPv6 route. Vitest fails the run on an uncaught error.
+    const { fetch: undiciFetch } = await import("undici");
+    const uncaught = vi.fn();
+    process.on("uncaughtException", uncaught);
+
+    const agent = createPinnedAgent(["ff02::1", "224.0.0.1"]);
+    try {
+      await expect(
+        undiciFetch("https://this-name-cannot-resolve.invalid/", {
+          dispatcher: agent,
+        }),
+      ).rejects.toThrow("fetch failed");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncaught).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", uncaught);
+      await agent.close();
+    }
+  });
+
   it("hands the transport a dispatcher built from the validated answer", async () => {
     // A resolver that turns hostile immediately after validation. It must be
     // consulted exactly once: everything after that rides the pin.
@@ -764,6 +879,59 @@ describe("createGuardedFetch — the connection is pinned to the validated addre
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(dispatchers[0]).toBeDefined();
   });
+
+  it("bounds an opted-in dispatcher cache, reuses recent pins and closes the evicted agent", async () => {
+    const dispatchers: Agent[] = [];
+    const baseFetch = vi.fn(
+      async (_url: URL, _init: RequestInit, dispatcher?: Agent) => {
+        if (!dispatcher) throw new Error("expected a pinned dispatcher");
+        dispatchers.push(dispatcher);
+        return new Response(null, { status: 200 });
+      },
+    );
+    const lookup = vi
+      .fn()
+      .mockResolvedValueOnce([PUBLIC_V4])
+      .mockResolvedValueOnce(["1.1.1.1"])
+      .mockResolvedValueOnce([PUBLIC_V4])
+      .mockResolvedValueOnce(["8.8.8.8"])
+      .mockResolvedValueOnce(["1.1.1.1"]);
+    const guarded = createGuardedFetch({
+      baseFetch,
+      lookup,
+      maxPinnedAgents: 2,
+    });
+
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        await guarded("https://changing.example.com/client.json");
+      }
+      expect(dispatchers[2]).toBe(dispatchers[0]);
+      expect(dispatchers[0].closed).toBe(false);
+      expect(dispatchers[1].closed).toBe(true);
+      expect(dispatchers[3].closed).toBe(false);
+
+      // A pin that was evicted can be used again with a new, open agent.
+      await guarded("https://changing.example.com/client.json");
+      expect(dispatchers[4]).not.toBe(dispatchers[1]);
+      expect(dispatchers[4].closed).toBe(false);
+    } finally {
+      await Promise.all(
+        [...new Set(dispatchers)]
+          .filter((agent) => !agent.closed)
+          .map((agent) => agent.close()),
+      );
+    }
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "refuses an invalid pinned-agent bound (%s)",
+    (maxPinnedAgents) => {
+      expect(() => createGuardedFetch({ maxPinnedAgents })).toThrow(
+        "maxPinnedAgents must be a positive integer",
+      );
+    },
+  );
 
   it("does NOT pin an allowlisted host, which is trusted by name", async () => {
     const dispatchers: unknown[] = [];
@@ -1003,6 +1171,91 @@ describe("createGuardedFetch: refuseCrossOriginRedirect (pooled posture)", () =>
   });
 });
 
+describe("createGuardedFetch: followRedirects false", () => {
+  const redirect = (status: number, location: string) =>
+    new Response(null, { status, headers: { location } });
+
+  // The OAuth client metadata document fetch treats any redirect as a refusal
+  // (mcp-use clients.ts `redirect: "manual"` plus `status !== 200`). The
+  // guard's own same-origin follow is what this option turns off, so the
+  // caller sees the 3xx and no second request is sent.
+  it.each([301, 302, 303, 307, 308])(
+    "returns a %s to the caller and sends no second request, even to the same origin",
+    async (status) => {
+      const baseFetch = vi
+        .fn()
+        .mockResolvedValueOnce(redirect(status, "https://meta.example.com/b"))
+        .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+      const guarded = createGuardedFetch({
+        baseFetch,
+        lookup: resolvesTo(PUBLIC_V4),
+        followRedirects: false,
+      });
+
+      const response = await guarded("https://meta.example.com/a");
+
+      expect(response.status).toBe(status);
+      expect(response.headers.get("location")).toBe(
+        "https://meta.example.com/b",
+      );
+      expect(baseFetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not validate or resolve the Location it declines to follow", async () => {
+    const lookup = resolvesTo(PUBLIC_V4);
+    const baseFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        redirect(302, "http://169.254.169.254/latest/meta-data/"),
+      );
+    const guarded = createGuardedFetch({
+      baseFetch,
+      lookup,
+      followRedirects: false,
+    });
+
+    const response = await guarded("https://meta.example.com/a");
+
+    expect(response.status).toBe(302);
+    // Only the first hop was ever resolved.
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses an internal first hop before any connection", async () => {
+    const baseFetch = vi.fn(async () => new Response("ok"));
+    const guarded = createGuardedFetch({
+      baseFetch,
+      lookup: resolvesTo("10.0.0.5"),
+      followRedirects: false,
+    });
+
+    await expect(guarded("https://meta.example.com/a")).rejects.toThrow(
+      NOT_A_PERMITTED_TARGET,
+    );
+    expect(baseFetch).not.toHaveBeenCalled();
+  });
+
+  it("leaves the default alone: a same-origin redirect is followed when the option is omitted or true", async () => {
+    for (const options of [{}, { followRedirects: true }]) {
+      const baseFetch = vi
+        .fn()
+        .mockResolvedValueOnce(redirect(302, "https://meta.example.com/b"))
+        .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+      const guarded = createGuardedFetch({
+        baseFetch,
+        lookup: resolvesTo(PUBLIC_V4),
+        ...options,
+      });
+
+      const response = await guarded("https://meta.example.com/a");
+
+      expect(response.status).toBe(200);
+      expect(baseFetch).toHaveBeenCalledTimes(2);
+    }
+  });
+});
+
 describe("createGuardedFetch: the response body is bounded", () => {
   it("aborts a response body that exceeds the byte ceiling", async () => {
     const baseFetch = vi.fn(async () => new Response("abcdefgh")); // 8 bytes
@@ -1056,6 +1309,34 @@ describe("isInternalTarget", () => {
   it("classifies a mixed internal + public set as external", () => {
     // One public answer in a rebinding-style set means the header must not go.
     expect(isInternalTarget(target(["10.0.0.5", PUBLIC_V4]))).toBe(false);
+  });
+});
+
+describe("isAddressProvenInternal", () => {
+  const target = (addresses: string[]) => ({
+    url: new URL("http://backend.example/mcp"),
+    addresses,
+  });
+
+  it("does not accept an allowlisted (empty-address, trusted-by-name) target", () => {
+    // The one case where it parts from isInternalTarget: nothing was resolved
+    // or pinned, so nothing proves where the connection lands.
+    expect(isAddressProvenInternal(target([]))).toBe(false);
+  });
+
+  it("accepts an all-internal-service address set", () => {
+    expect(isAddressProvenInternal(target(["10.0.0.5", "127.0.0.1"]))).toBe(
+      true,
+    );
+    expect(isAddressProvenInternal(target(["fd00::5"]))).toBe(true);
+  });
+
+  it("refuses a public, metadata or mixed address set", () => {
+    expect(isAddressProvenInternal(target([PUBLIC_V4]))).toBe(false);
+    expect(isAddressProvenInternal(target(["169.254.169.254"]))).toBe(false);
+    expect(isAddressProvenInternal(target(["10.0.0.5", PUBLIC_V4]))).toBe(
+      false,
+    );
   });
 });
 
@@ -1237,6 +1518,77 @@ describe("createGuardedFetch: the gateway backend trust header", () => {
   });
 });
 
+describe("createGuardedFetch: internal-only headers (the pooled X-MCP-Actor)", () => {
+  const ok = () => new Response("ok", { status: 200 });
+  const redirect = (status: number, location: string) =>
+    new Response(null, { status, headers: { location } });
+  const ACTOR = "tech.one@example.com";
+  const sentHeaders = (baseFetch: { mock: { calls: unknown[][] } }, call = 0) =>
+    (baseFetch.mock.calls[call][1] as { headers: Headers }).headers;
+
+  // The posture createPoolGuardedFetch builds for both pooled transports.
+  const poolGuard = (
+    baseFetch: (url: string | URL, init?: RequestInit) => Promise<Response>,
+    lookup: (hostname: string) => Promise<string[]>,
+  ) =>
+    createGuardedFetch({
+      baseFetch,
+      lookup,
+      allowPrivateAddresses: true,
+      refuseCrossOriginRedirect: true,
+      internalOnlyHeaders: ["x-mcp-actor"],
+    });
+
+  it("keeps the header for an internal destination", async () => {
+    const baseFetch = vi.fn(async () => ok());
+    await poolGuard(baseFetch, resolvesTo("10.0.0.5"))(
+      "http://backend.internal/mcp",
+      { headers: { "x-mcp-actor": ACTOR } },
+    );
+    expect(sentHeaders(baseFetch).get("x-mcp-actor")).toBe(ACTOR);
+  });
+
+  it("deletes the header for a public destination and leaves the rest", async () => {
+    const baseFetch = vi.fn(async () => ok());
+    await poolGuard(baseFetch, resolvesTo(PUBLIC_V4))(
+      "https://mcp.example.com/mcp",
+      { headers: { "x-mcp-actor": ACTOR, authorization: "Bearer row" } },
+    );
+    expect(sentHeaders(baseFetch).get("x-mcp-actor")).toBeNull();
+    expect(sentHeaders(baseFetch).get("authorization")).toBe("Bearer row");
+  });
+
+  it("re-checks on a same-origin redirect hop", async () => {
+    // Same origin, re-resolved to a public address on the second lookup: the
+    // destination's status can change between hops, so the check runs per hop.
+    // A same-origin hop reuses (and mutates) one Headers object, so each hop's
+    // value is copied at send time rather than read back afterwards.
+    const actorPerHop: (string | null)[] = [];
+    const responses = [redirect(307, "/next"), ok()];
+    const baseFetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      actorPerHop.push(new Headers(init?.headers).get("x-mcp-actor"));
+      return responses.shift() ?? ok();
+    });
+    const lookup = vi
+      .fn()
+      .mockResolvedValueOnce(["10.0.0.5"])
+      .mockResolvedValueOnce([PUBLIC_V4]);
+    await poolGuard(baseFetch, lookup)("http://backend.internal/mcp", {
+      headers: { "x-mcp-actor": ACTOR },
+    });
+    expect(actorPerHop).toEqual([ACTOR, null]);
+  });
+
+  it("changes nothing for a caller that names no internal-only headers (the Inspector)", async () => {
+    const baseFetch = vi.fn(async () => ok());
+    await createGuardedFetch({ baseFetch, lookup: resolvesTo(PUBLIC_V4) })(
+      "https://mcp.example.com/mcp",
+      { headers: { "x-mcp-actor": ACTOR } },
+    );
+    expect(sentHeaders(baseFetch).get("x-mcp-actor")).toBe(ACTOR);
+  });
+});
+
 describe("warnIfGatewayBackendSecretUnset", () => {
   const ORIGINAL_SECRET = process.env.GATEWAY_BACKEND_SECRET;
 
@@ -1271,6 +1623,12 @@ describe("warnIfGatewayBackendSecretUnset", () => {
     expect(logger.warn.mock.calls[0][0]).toContain(
       "GATEWAY_BACKEND_SECRET is not set",
     );
+    // Backends require the header, so the line says requests are refused
+    // rather than describing an optional or transitional state.
+    expect(logger.warn.mock.calls[0][0]).toContain(
+      "backends that require it refuse them",
+    );
+    expect(logger.warn.mock.calls[0][0]).not.toContain("staged rollout");
   });
 
   it("warns that a too-short secret is ignored", async () => {
@@ -1279,6 +1637,9 @@ describe("warnIfGatewayBackendSecretUnset", () => {
     warn();
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn.mock.calls[0][0]).toContain("shorter than 32 bytes");
+    expect(logger.warn.mock.calls[0][0]).toContain(
+      "backends that require it refuse those requests",
+    );
   });
 
   it("stays silent when a valid secret is set", async () => {

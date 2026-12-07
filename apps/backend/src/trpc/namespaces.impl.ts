@@ -1,4 +1,4 @@
-import type { AuditActor } from "@repo/trpc";
+import type { AuditActor, ServerDetailLevel } from "@repo/trpc";
 import {
   CreateNamespaceRequestSchema,
   CreateNamespaceResponseSchema,
@@ -20,8 +20,11 @@ import {
   UpdateNamespaceToolStatusRequestSchema,
   UpdateNamespaceToolStatusResponseSchema,
 } from "@repo/zod-types";
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 
+import { clientSafeMessage } from "@/lib/client-safe-error";
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import {
@@ -30,16 +33,47 @@ import {
   namespacesRepository,
   toolsRepository,
 } from "../db/repositories";
+import { OwnershipRefusal } from "../db/repositories/ownership-invariant";
+import { writeCallerOf } from "../db/repositories/write-caller";
 import { NamespacesSerializer } from "../db/serializers";
 import { emitAdminEvent } from "../lib/audit/admin-event";
+import { withAdminAudit } from "../lib/audit/admin-write";
+import {
+  describeUpdate,
+  NAMESPACE_UPDATE_FIELDS,
+  TOOL_STATUS_UPDATE_FIELDS,
+} from "../lib/audit/before-state";
 import { clearFilterCache } from "../lib/metamcp/metamcp-middleware/filter-tools.functional";
 import {
   clearOverrideCache,
   mapOverrideNameToOriginal,
 } from "../lib/metamcp/metamcp-middleware/tool-overrides.functional";
 import { metaMcpServerPool } from "../lib/metamcp/metamcp-server-pool";
+import { notifyNamespaceMountChange } from "../lib/metamcp/namespace-mount-events";
+import { logRefusal } from "./refusal-log";
+import { topologyRemovalImplementations } from "./topology-removal.impl";
+
+/**
+ * How many servers a namespace update mounts that the namespace did not have,
+ * from the server list locked in the write and the list the request carried.
+ * A request without a list changes no mount.
+ */
+function mountsAdded(
+  previousServerUuids: readonly string[],
+  requested: readonly string[] | undefined,
+): number {
+  if (!requested) return 0;
+  const had = new Set(previousServerUuids.map((uuid) => uuid.toLowerCase()));
+  return new Set(
+    requested
+      .map((uuid) => uuid.toLowerCase())
+      .filter((uuid) => !had.has(uuid)),
+  ).size;
+}
 
 export const namespacesImplementations = {
+  // removalImpact and remove: the leaf-only removal (topology-removal.impl).
+  ...topologyRemovalImplementations("namespace"),
   create: async (
     input: z.infer<typeof CreateNamespaceRequestSchema>,
     userId: string,
@@ -51,7 +85,10 @@ export const namespacesImplementations = {
         input.user_id !== undefined ? input.user_id : null;
       const isPublicNamespace = effectiveUserId === null;
 
-      // Validate server accessibility and relationship rules
+      // Validate server accessibility and relationship rules. This read is
+      // the early, unlocked answer; the same rules are judged again on the
+      // locked rows inside the write (ownership-invariant), which is the
+      // judgement that holds when a server changes owner meanwhile.
       if (input.mcpServerUuids && input.mcpServerUuids.length > 0) {
         // Get detailed server information to validate access and ownership
         const serverPromises = input.mcpServerUuids.map((uuid) =>
@@ -90,12 +127,34 @@ export const namespacesImplementations = {
         }
       }
 
-      const result = await namespacesRepository.create({
-        name: input.name,
-        description: input.description,
-        mcpServerUuids: input.mcpServerUuids,
-        user_id: effectiveUserId,
-      });
+      // For an admin-plane key the namespace rows and their audit row are one
+      // transaction (an audit failure fails the create); for everyone else the
+      // event is emitted best-effort right after the write.
+      const result = await withAdminAudit(
+        actor,
+        (...tx) =>
+          namespacesRepository.create(
+            {
+              name: input.name,
+              description: input.description,
+              mcpServerUuids: input.mcpServerUuids,
+              user_id: effectiveUserId,
+              // The servers are judged again under their locks in the write.
+              callerUserId: userId,
+            },
+            ...tx,
+          ),
+        (created) => ({
+          action: "namespace.create",
+          target_type: "namespace",
+          target_id: created.uuid,
+          detail: {
+            name: created.name,
+            owner_user_id: effectiveUserId,
+            mcp_server_count: input.mcpServerUuids?.length ?? 0,
+          },
+        }),
+      );
 
       // Ensure idle MetaMCP server exists for the new namespace to improve performance
       // Run this asynchronously to avoid blocking the response
@@ -114,28 +173,26 @@ export const namespacesImplementations = {
           // Don't fail the entire create operation if idle server creation fails
         });
 
-      emitAdminEvent(actor, {
-        action: "namespace.create",
-        target_type: "namespace",
-        target_id: result.uuid,
-        detail: {
-          name: result.name,
-          owner_user_id: effectiveUserId,
-          mcp_server_count: input.mcpServerUuids?.length ?? 0,
-        },
-      });
-
       return {
         success: true as const,
         data: NamespacesSerializer.serializeNamespace(result),
         message: "Namespace created successfully",
       };
     } catch (error) {
-      logger.error("Error creating namespace:", error);
+      // A coded refusal (the change budget, a rule) reaches the caller as
+      // itself, never as `success: false` inside an HTTP 200.
+      if (error instanceof TRPCError) throw error;
+      if (error instanceof OwnershipRefusal) {
+        logRefusal(error, "a namespace create");
+        return {
+          success: false as const,
+          message: clientSafeMessage(error),
+        };
+      }
+      logger.error("Error creating namespace:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -154,7 +211,7 @@ export const namespacesImplementations = {
         message: "Namespaces retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching namespaces:", error);
+      logger.error("Error fetching namespaces:", describeDbError(error));
       return {
         success: false as const,
         data: [],
@@ -175,7 +232,7 @@ export const namespacesImplementations = {
         message: "Namespaces retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching all namespaces:", error);
+      logger.error("Error fetching all namespaces:", describeDbError(error));
       return {
         success: false as const,
         data: [],
@@ -189,7 +246,7 @@ export const namespacesImplementations = {
       uuid: string;
     },
     userId: string,
-    isAdmin: boolean,
+    detail: ServerDetailLevel,
   ): Promise<z.infer<typeof GetNamespaceResponseSchema>> => {
     try {
       const namespaceWithServers =
@@ -218,15 +275,16 @@ export const namespacesImplementations = {
         success: true as const,
         // protectedProcedure: the embedded server objects carry the same
         // credential + internal-URL fields the mcpServers router redacts,
-        // so they follow the same rule here.
+        // so they follow the same rule here, at the level the router decided
+        // from the verified caller.
         data: NamespacesSerializer.serializeNamespaceWithServers(
           namespaceWithServers,
-          isAdmin,
+          detail,
         ),
         message: "Namespace retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching namespace:", error);
+      logger.error("Error fetching namespace:", describeDbError(error));
       return {
         success: false as const,
         message: "Failed to fetch namespace",
@@ -272,7 +330,7 @@ export const namespacesImplementations = {
         message: "Namespace tools retrieved successfully",
       };
     } catch (error) {
-      logger.error("Error fetching namespace tools:", error);
+      logger.error("Error fetching namespace tools:", describeDbError(error));
       return {
         success: false as const,
         data: [],
@@ -352,11 +410,10 @@ export const namespacesImplementations = {
         message: "Namespace deleted successfully",
       };
     } catch (error) {
-      logger.error("Error deleting namespace:", error);
+      logger.error("Error deleting namespace:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -431,13 +488,59 @@ export const namespacesImplementations = {
         }
       }
 
-      const result = await namespacesRepository.update({
-        uuid: input.uuid,
-        name: input.name,
-        description: input.description,
-        user_id: input.user_id,
-        mcpServerUuids: input.mcpServerUuids,
-      });
+      // For an admin-plane key the namespace rows and their audit row are one
+      // transaction; for everyone else the event is emitted best-effort right
+      // after the write.
+      const written = await withAdminAudit(
+        actor,
+        (...tx) =>
+          namespacesRepository.updateReportingPrevious(
+            {
+              uuid: input.uuid,
+              name: input.name,
+              description: input.description,
+              user_id: input.user_id,
+              mcpServerUuids: input.mcpServerUuids,
+              // Judged again on the locked rows inside the write: the
+              // caller's ownership, the servers' owners and the endpoints
+              // that serve the namespace (ownership-invariant).
+              callerUserId: userId,
+            },
+            // An admin-plane key's unmount keeps the server's tool rows.
+            writeCallerOf(actor),
+            ...tx,
+          ),
+        ({ namespace: updated, previous, previousServerUuids }) => ({
+          action: "namespace.update",
+          target_type: "namespace",
+          target_id: updated.uuid,
+          detail: {
+            name: updated.name,
+            mcp_server_count: input.mcpServerUuids?.length ?? 0,
+            // Servers this write mounted that the namespace did not have,
+            // read against the list locked in the write. It is what the
+            // change budget classes the write by (loosen when above zero).
+            mounts_added: mountsAdded(
+              previousServerUuids,
+              input.mcpServerUuids,
+            ),
+            // The previous and new value of each field this write changed,
+            // read under the namespace's row lock; the server list is
+            // compared as a set, and only when the request carried one.
+            ...describeUpdate(
+              { ...previous, server_uuids: previousServerUuids },
+              {
+                ...updated,
+                server_uuids: input.mcpServerUuids
+                  ? [...new Set(input.mcpServerUuids)].sort()
+                  : previousServerUuids,
+              },
+              NAMESPACE_UPDATE_FIELDS,
+            ),
+          },
+        }),
+      );
+      const result = written.namespace;
 
       // Invalidate idle MetaMCP server for this namespace since the MCP servers list may have changed
       // Run this asynchronously to avoid blocking the response
@@ -478,27 +581,26 @@ export const namespacesImplementations = {
         `Cleared tool overrides cache for updated namespace ${input.uuid}`,
       );
 
-      emitAdminEvent(actor, {
-        action: "namespace.update",
-        target_type: "namespace",
-        target_id: result.uuid,
-        detail: {
-          name: result.name,
-          mcp_server_count: input.mcpServerUuids?.length ?? 0,
-        },
-      });
-
       return {
         success: true as const,
         data: NamespacesSerializer.serializeNamespace(result),
         message: "Namespace updated successfully",
       };
     } catch (error) {
-      logger.error("Error updating namespace:", error);
+      // A coded refusal (the change budget, a rule) reaches the caller as
+      // itself, never as `success: false` inside an HTTP 200.
+      if (error instanceof TRPCError) throw error;
+      if (error instanceof OwnershipRefusal) {
+        logRefusal(error, "a namespace update");
+        return {
+          success: false as const,
+          message: clientSafeMessage(error),
+        };
+      }
+      logger.error("Error updating namespace:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -543,6 +645,13 @@ export const namespacesImplementations = {
           message: "Server not found in namespace",
         };
       }
+
+      // Live sessions of this namespace drop their routes to the server and
+      // are told to re-list, before this returns success. Enforcement does
+      // not wait on it: the tool filter reads the mount status on every call
+      // (namespace-server-lookup.ts). The idle and OpenAPI rebuilds below
+      // stay asynchronous; neither is what refuses a call.
+      notifyNamespaceMountChange(input.namespaceUuid, input.serverUuid);
 
       // Invalidate idle MetaMCP server for this namespace since server status changed
       // Run this asynchronously to avoid blocking the response
@@ -592,11 +701,10 @@ export const namespacesImplementations = {
         message: "Server status updated successfully",
       };
     } catch (error) {
-      logger.error("Error updating server status:", error);
+      logger.error("Error updating server status:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -628,13 +736,40 @@ export const namespacesImplementations = {
         };
       }
 
-      const updatedMapping = await namespaceMappingsRepository.updateToolStatus(
-        {
-          namespaceUuid: input.namespaceUuid,
-          toolUuid: input.toolUuid,
-          serverUuid: input.serverUuid,
-          status: input.status,
-        },
+      // For an admin-plane key the mapping write and its audit row are one
+      // transaction; for everyone else the event is emitted best-effort right
+      // after the write. No row is recorded when no mapping matched.
+      const updatedMapping = await withAdminAudit(
+        actor,
+        (...tx) =>
+          namespaceMappingsRepository.updateToolStatusReportingPrevious(
+            {
+              namespaceUuid: input.namespaceUuid,
+              toolUuid: input.toolUuid,
+              serverUuid: input.serverUuid,
+              status: input.status,
+            },
+            ...tx,
+          ),
+        (written) =>
+          written
+            ? {
+                action: "namespace.tool_status",
+                target_type: "namespace",
+                target_id: input.namespaceUuid,
+                detail: {
+                  tool_uuid: input.toolUuid,
+                  server_uuid: input.serverUuid,
+                  status: input.status,
+                  // The status the tool had, read under the mapping's row lock.
+                  ...describeUpdate(
+                    { status: written.previousStatus },
+                    { status: written.mapping.status },
+                    TOOL_STATUS_UPDATE_FIELDS,
+                  ),
+                },
+              }
+            : null,
       );
 
       if (!updatedMapping) {
@@ -644,27 +779,18 @@ export const namespacesImplementations = {
         };
       }
 
-      emitAdminEvent(actor, {
-        action: "namespace.tool_status",
-        target_type: "namespace",
-        target_id: input.namespaceUuid,
-        detail: {
-          tool_uuid: input.toolUuid,
-          server_uuid: input.serverUuid,
-          status: input.status,
-        },
-      });
-
       return {
         success: true as const,
         message: "Tool status updated successfully",
       };
     } catch (error) {
-      logger.error("Error updating tool status:", error);
+      // A coded refusal (the change budget, a rule) reaches the caller as
+      // itself, never as `success: false` inside an HTTP 200.
+      if (error instanceof TRPCError) throw error;
+      logger.error("Error updating tool status:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -739,11 +865,10 @@ export const namespacesImplementations = {
         message: "Tool overrides updated successfully",
       };
     } catch (error) {
-      logger.error("Error updating tool overrides:", error);
+      logger.error("Error updating tool overrides:", describeDbError(error));
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -776,9 +901,34 @@ export const namespacesImplementations = {
         };
       }
 
-      const result = await namespacesRepository.setToolPolicy(
-        input.namespaceUuid,
-        input.toolPolicy,
+      // The policy write and its audit row are one transaction for an
+      // admin-plane key (an audit failure leaves the policy as it was); for
+      // everyone else the event is emitted best-effort right after the write.
+      // A no-op set (same value) is recorded too: it is still an administrator
+      // asserting the namespace's policy. Recorded with the value it replaced
+      // so the audit trail alone says whether a namespace was opened up or
+      // locked down, and when.
+      const result = await withAdminAudit(
+        actor,
+        (...tx) =>
+          namespacesRepository.setToolPolicy(
+            input.namespaceUuid,
+            input.toolPolicy,
+            ...tx,
+          ),
+        (written) =>
+          written
+            ? {
+                action: "namespace.tool_policy",
+                target_type: "namespace",
+                target_id: input.namespaceUuid,
+                detail: {
+                  name: written.namespace.name,
+                  previous: written.previous,
+                  tool_policy: written.namespace.tool_policy,
+                },
+              }
+            : null,
       );
 
       if (!result) {
@@ -790,23 +940,10 @@ export const namespacesImplementations = {
 
       // The filter caches the policy (and statuses) for up to a second; clear
       // this namespace's entries so the flip applies to the very next
-      // tools/list or tools/call rather than within the TTL.
+      // tools/list or tools/call rather than within the TTL. After the commit,
+      // so a request that refills the cache in between cannot cache the old
+      // policy.
       clearFilterCache(input.namespaceUuid);
-
-      // Recorded with the value it replaced so the audit trail alone says
-      // whether a namespace was opened up or locked down, and when. A no-op
-      // set (same value) is recorded too: it is still an administrator
-      // asserting the namespace's policy.
-      emitAdminEvent(actor, {
-        action: "namespace.tool_policy",
-        target_type: "namespace",
-        target_id: input.namespaceUuid,
-        detail: {
-          name: result.namespace.name,
-          previous: result.previous,
-          tool_policy: result.namespace.tool_policy,
-        },
-      });
 
       return {
         success: true as const,
@@ -817,11 +954,16 @@ export const namespacesImplementations = {
         data: NamespacesSerializer.serializeNamespace(result.namespace),
       };
     } catch (error) {
-      logger.error("Error setting namespace tool policy:", error);
+      // A coded refusal (the change budget, a rule) reaches the caller as
+      // itself, never as `success: false` inside an HTTP 200.
+      if (error instanceof TRPCError) throw error;
+      logger.error(
+        "Error setting namespace tool policy:",
+        describeDbError(error),
+      );
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error),
       };
     }
   },
@@ -830,6 +972,7 @@ export const namespacesImplementations = {
     input: z.infer<typeof RefreshNamespaceToolsRequestSchema>,
     userId: string,
     isAdmin: boolean,
+    actor?: AuditActor,
   ): Promise<z.infer<typeof RefreshNamespaceToolsResponseSchema>> => {
     try {
       // First, check if user has permission to refresh tools for this namespace
@@ -932,7 +1075,7 @@ export const namespacesImplementations = {
           // If mapping fails, continue with the parsed name (it's likely an original tool)
           logger.warn(
             `Failed to map override name for tool "${toolName}":`,
-            error,
+            describeDbError(error),
           );
         }
 
@@ -971,11 +1114,26 @@ export const namespacesImplementations = {
         }
       > = {};
 
-      for (const parsedTool of parsedTools) {
-        // Find server by name - first try exact match
-        let server = await mcpServersRepository.findByName(
-          parsedTool.serverName,
+      // A tool names its server by name, and the name is looked up among the
+      // servers THIS namespace mounts, never across every server the gateway
+      // holds: a server the namespace does not mount, whatever its owner, is
+      // not one this refresh may write tools for. A name two mounted servers
+      // share is ambiguous and resolves to none.
+      const mountedByName = new Map<string, { uuid: string } | null>();
+      for (const mounted of await namespacesRepository.findMountedServerRefs(
+        input.namespaceUuid,
+      )) {
+        mountedByName.set(
+          mounted.name,
+          mountedByName.has(mounted.name) ? null : { uuid: mounted.uuid },
         );
+      }
+      const mountedServer = (name: string): { uuid: string } | undefined =>
+        mountedByName.get(name) ?? undefined;
+
+      for (const parsedTool of parsedTools) {
+        // Find the mounted server by name - first try exact match
+        let server = mountedServer(parsedTool.serverName);
 
         // If exact match fails, try to handle nested MetaMCP scenarios
         // For nested MetaMCP, tool names may be in format "ParentServer__ChildServer__tool"
@@ -989,7 +1147,7 @@ export const namespacesImplementations = {
             firstDoubleUnderscoreIndex,
           );
 
-          server = await mcpServersRepository.findByName(actualServerName);
+          server = mountedServer(actualServerName);
 
           if (server) {
             logger.info(
@@ -1006,7 +1164,7 @@ export const namespacesImplementations = {
 
         if (!server) {
           logger.warn(
-            `Server "${parsedTool.serverName}" not found in database, skipping tool "${parsedTool.toolName}"`,
+            `Server "${parsedTool.serverName}" is not mounted in this namespace, skipping tool "${parsedTool.toolName}"`,
           );
           continue;
         }
@@ -1032,56 +1190,110 @@ export const namespacesImplementations = {
         };
       }
 
-      let totalToolsCreated = 0;
-      let totalMappingsCreated = 0;
-      // The policy the mapping writes followed, as each write read it under
-      // its own lock (see bulkUpsertNamespaceToolMappings).
-      let allowlistWrite = false;
+      // Every server's tools and mappings are written together. For an admin-
+      // plane key they share ONE transaction with the audit row (an audit
+      // failure rolls the whole refresh back, so a refresh is never half
+      // applied or unrecorded); for everyone else each repository call is its
+      // own transaction, as it always was, and nothing is recorded, as before.
+      // The row names counts and ids, no tool schema or description.
+      const refreshed = await withAdminAudit(
+        actor,
+        async (...tx) => {
+          let toolsCreated = 0;
+          let mappingsCreated = 0;
+          let activeRowsWritten = 0;
+          // The policy the mapping writes followed, as each write read it under
+          // its own lock (see bulkUpsertNamespaceToolMappings).
+          let allowlist = false;
 
-      // Process tools for each server
-      for (const [serverName, serverData] of Object.entries(
-        toolsByServerName,
-      )) {
-        const { serverUuid, tools } = serverData;
+          // Process tools for each server
+          for (const [serverName, serverData] of Object.entries(
+            toolsByServerName,
+          )) {
+            const { serverUuid, tools } = serverData;
 
-        // Bulk upsert tools to the tools table with the actual tool names
-        const upsertedTools = await toolsRepository.bulkUpsert({
-          mcpServerUuid: serverUuid,
-          tools: tools.map((tool) => ({
-            name: tool.toolName, // Use the actual tool name, not the prefixed name
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-          })),
-        });
+            // Bulk upsert tools to the tools table with the actual tool names
+            const upsertedTools = await toolsRepository.bulkUpsert(
+              {
+                mcpServerUuid: serverUuid,
+                tools: tools.map((tool) => ({
+                  name: tool.toolName, // Use the actual tool name, not the prefixed name
+                  description: tool.description,
+                  inputSchema: tool.inputSchema,
+                })),
+              },
+              ...tx,
+            );
 
-        totalToolsCreated += upsertedTools.length;
+            toolsCreated += upsertedTools.length;
 
-        // Create namespace tool mappings. ACTIVE is what a refresh asks for;
-        // in an `allowlist` namespace the repository creates new rows
-        // INACTIVE instead and leaves existing rows' status alone, so a
-        // refresh never allowlists a tool (the platform's admin CLI runs one
-        // during provisioning).
-        const toolMappings = upsertedTools.map((tool) => ({
-          toolUuid: tool.uuid,
-          serverUuid: serverUuid,
-          status: "ACTIVE" as const,
-        }));
+            // Create namespace tool mappings. ACTIVE is what a refresh asks
+            // for; in an `allowlist` namespace the repository creates new rows
+            // INACTIVE instead and leaves existing rows' status alone, so a
+            // refresh never allowlists a tool (the platform's admin CLI runs
+            // one during provisioning).
+            const toolMappings = upsertedTools.map((tool) => ({
+              toolUuid: tool.uuid,
+              serverUuid: serverUuid,
+              status: "ACTIVE" as const,
+            }));
 
-        const { mappings: createdMappings, toolPolicy } =
-          await namespaceMappingsRepository.bulkUpsertNamespaceToolMappings({
-            namespaceUuid: input.namespaceUuid,
-            toolMappings,
-          });
+            // An admin-plane key's refresh never changes a row that exists:
+            // it inserts the rows that do not, with the status the namespace
+            // policy gives a new row, and reports exactly those.
+            const { mappings: createdMappings, toolPolicy } =
+              await namespaceMappingsRepository.bulkUpsertNamespaceToolMappings(
+                {
+                  namespaceUuid: input.namespaceUuid,
+                  toolMappings,
+                },
+                writeCallerOf(actor),
+                ...tx,
+              );
 
-        totalMappingsCreated += createdMappings.length;
-        if (toolPolicy !== undefined && toolPolicy !== "allow_all") {
-          allowlistWrite = true;
-        }
+            mappingsCreated += createdMappings.length;
+            activeRowsWritten += createdMappings.filter(
+              (mapping) => mapping.status === "ACTIVE",
+            ).length;
+            if (toolPolicy !== undefined && toolPolicy !== "allow_all") {
+              allowlist = true;
+            }
 
-        logger.info(
-          `Processed ${tools.length} tools for server "${serverName}" (${serverUuid})`,
-        );
-      }
+            logger.info(
+              `Processed ${tools.length} tools for server "${serverName}" (${serverUuid})`,
+            );
+          }
+          return {
+            toolsCreated,
+            mappingsCreated,
+            activeRowsWritten,
+            allowlist,
+          };
+        },
+        // Only for an admin-plane key. A refresh has never been audited for a
+        // human session, and the namespace page's own connection can send one
+        // every time it is opened, so recording those would add a row per page
+        // view to an append-only table.
+        (written) =>
+          actor?.admin_plane
+            ? {
+                action: "namespace.refresh_tools",
+                target_type: "namespace",
+                target_id: input.namespaceUuid,
+                detail: {
+                  server_count: Object.keys(toolsByServerName).length,
+                  tools_written: written.toolsCreated,
+                  mappings_written: written.mappingsCreated,
+                  // Rows this refresh wrote that serve a tool (status
+                  // ACTIVE): what the change budget classes it by.
+                  active_rows_written: written.activeRowsWritten,
+                },
+              }
+            : null,
+      );
+      const totalToolsCreated = refreshed.toolsCreated;
+      const totalMappingsCreated = refreshed.mappingsCreated;
+      const allowlistWrite = refreshed.allowlist;
 
       // Invalidate idle MetaMCP server for this namespace since tools were refreshed
       // Run this asynchronously to avoid blocking the response
@@ -1127,11 +1339,18 @@ export const namespacesImplementations = {
         mappingsCreated: totalMappingsCreated,
       };
     } catch (error) {
-      logger.error("Error refreshing namespace tools:", error);
+      // A coded refusal (the change budget, a rule) reaches the caller as
+      // itself, never as `success: false` inside an HTTP 200.
+      if (error instanceof TRPCError) throw error;
+      logger.error("Error refreshing namespace tools:", describeDbError(error));
+      // A member can reach the reads and writes above. Normal response data
+      // bypasses tRPC's error masking, so never echo a caught DB message.
+      // The exception is an error written for the caller (the admin-plane
+      // audit failure, whose fixed sentence tells the operator the refresh was
+      // rolled back): it keeps its own message.
       return {
         success: false as const,
-        message:
-          error instanceof Error ? error.message : "Internal server error",
+        message: clientSafeMessage(error, "Failed to refresh namespace tools"),
       };
     }
   },

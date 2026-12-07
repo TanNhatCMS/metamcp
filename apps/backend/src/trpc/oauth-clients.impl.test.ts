@@ -32,6 +32,9 @@ const { oauthRepoMock } = vi.hoisted(() => ({
     upsertClient: vi.fn(),
     listClients: vi.fn(),
     deleteClient: vi.fn(),
+    getClient: vi.fn(),
+    approvePendingDcrClient: vi.fn(),
+    rejectPendingDcrClient: vi.fn(),
   },
 }));
 
@@ -121,6 +124,122 @@ describe("oauthClientsImplementations.create", () => {
     await expect(
       oauthClientsImplementations.create(baseCreateInput),
     ).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+  });
+});
+
+describe("oauthClientsImplementations.create stamps the approval", () => {
+  it("writes an admin-created client approved, whatever the input says", async () => {
+    const result = await oauthClientsImplementations.create({
+      ...baseCreateInput,
+      approval_status: "pending",
+      approved_by: "someone",
+      registration_source: "dcr",
+    } as typeof baseCreateInput);
+
+    expect(result.approval_status).toBe("approved");
+    const stored = oauthRepoMock.upsertClient.mock.calls[0][0];
+    expect(stored).toMatchObject({
+      registration_source: "admin",
+      approval_status: "approved",
+    });
+    expect(stored).not.toHaveProperty("approved_by");
+  });
+});
+
+describe("oauthClientsImplementations.approve and reject", () => {
+  const adminActor = {
+    actor_id: "admin-1",
+    actor_label: "admin@example.test",
+    actor_ip: null,
+    actor_user_agent: null,
+    request_id: null,
+  };
+  const pendingRow = {
+    client_id: "mcp_client_pending",
+    client_name: "Claude Code",
+    redirect_uris: ["http://localhost:53682/callback"],
+    registration_source: "dcr",
+    approval_status: "pending",
+  };
+
+  beforeEach(() => {
+    oauthRepoMock.getClient.mockResolvedValue(pendingRow);
+  });
+
+  it.each([
+    ["no authenticated actor", undefined],
+    ["an actor with no id", { ...adminActor, actor_id: null }],
+    [
+      "an admin-plane key",
+      {
+        ...adminActor,
+        admin_plane: { key_uuid: "k-1", owner_user_id: "admin-1" },
+      },
+    ],
+  ])("refuses %s before touching the row", async (_label, actor) => {
+    for (const decide of [
+      oauthClientsImplementations.approve,
+      oauthClientsImplementations.reject,
+    ]) {
+      await expect(
+        decide({ client_id: pendingRow.client_id }, actor),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    }
+    expect(oauthRepoMock.approvePendingDcrClient).not.toHaveBeenCalled();
+    expect(oauthRepoMock.rejectPendingDcrClient).not.toHaveBeenCalled();
+  });
+
+  it("approves with the session's administrator and the validated callbacks", async () => {
+    oauthRepoMock.approvePendingDcrClient.mockResolvedValue({
+      ...pendingRow,
+      approval_status: "approved",
+      approved_by: "admin-1",
+      approved_at: new Date(),
+      rejected_at: null,
+    });
+    const result = await oauthClientsImplementations.approve(
+      { client_id: pendingRow.client_id },
+      adminActor,
+    );
+    expect(result).toMatchObject({
+      approval_status: "approved",
+      approved_by: "admin-1",
+    });
+    expect(oauthRepoMock.approvePendingDcrClient).toHaveBeenCalledWith(
+      pendingRow.client_id,
+      pendingRow.redirect_uris,
+      "admin-1",
+    );
+  });
+
+  it("refuses a pending row whose callback is not loopback", async () => {
+    oauthRepoMock.getClient.mockResolvedValue({
+      ...pendingRow,
+      redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
+    });
+    await expect(
+      oauthClientsImplementations.approve(
+        { client_id: pendingRow.client_id },
+        adminActor,
+      ),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(oauthRepoMock.approvePendingDcrClient).not.toHaveBeenCalled();
+  });
+
+  it("reports a decision lost to a concurrent one as a conflict", async () => {
+    oauthRepoMock.approvePendingDcrClient.mockResolvedValue(null);
+    oauthRepoMock.getClient
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({
+        ...pendingRow,
+        approval_status: "rejected",
+      });
+    await expect(
+      oauthClientsImplementations.approve(
+        { client_id: pendingRow.client_id },
+        adminActor,
+      ),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
   });
 });
 
@@ -220,7 +339,9 @@ describe("oauthClientsImplementations.delete", () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.message).toBe("db down");
+    // The driver's text is not put in the reply; the log holds it.
+    expect(result.message).toBe("Internal server error");
+    expect(JSON.stringify(result)).not.toContain("db down");
   });
 });
 
@@ -236,10 +357,25 @@ describe("oauth-clients router RBAC", () => {
       response_types: ["code"],
       token_endpoint_auth_method: "none",
       scope: "admin",
+      approval_status: "approved" as const,
       created_at: new Date(),
     })),
     list: vi.fn(async () => ({ clients: [] })),
     delete: vi.fn(async () => ({ success: true, message: "ok" })),
+    approve: vi.fn(async () => ({
+      client_id: "mcp_client_x",
+      approval_status: "approved" as const,
+      approved_by: "u-admin",
+      approved_at: new Date(),
+      rejected_at: null,
+    })),
+    reject: vi.fn(async () => ({
+      client_id: "mcp_client_x",
+      approval_status: "rejected" as const,
+      approved_by: null,
+      approved_at: null,
+      rejected_at: new Date(),
+    })),
   });
 
   const admin = router.createCaller({
@@ -260,6 +396,12 @@ describe("oauth-clients router RBAC", () => {
     await expect(
       admin.delete({ client_id: "mcp_client_x" }),
     ).resolves.toMatchObject({ success: true });
+    await expect(
+      admin.approve({ client_id: "mcp_client_x" }),
+    ).resolves.toMatchObject({ approval_status: "approved" });
+    await expect(
+      admin.reject({ client_id: "mcp_client_x" }),
+    ).resolves.toMatchObject({ approval_status: "rejected" });
   });
 
   it("rejects a member with FORBIDDEN on every procedure", async () => {
@@ -269,6 +411,12 @@ describe("oauth-clients router RBAC", () => {
     });
     await expect(
       member.delete({ client_id: "mcp_client_x" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      member.approve({ client_id: "mcp_client_x" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      member.reject({ client_id: "mcp_client_x" }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 
@@ -282,5 +430,127 @@ describe("oauth-clients router RBAC", () => {
     await expect(
       anonymous.delete({ client_id: "mcp_client_x" }),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(
+      anonymous.approve({ client_id: "mcp_client_x" }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(
+      anonymous.reject({ client_id: "mcp_client_x" }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  });
+});
+
+describe("oauth-clients router list with a client metadata document row", () => {
+  // The enum trap: the router parses the listing with the shared output
+  // schema, so a stored `cimd` row that schema does not know fails the whole
+  // listing, and with it the OAuth Clients and Access pages for every
+  // operator. This runs the real implementation behind the real router and
+  // its real output schema.
+  const admin = createOAuthClientsRouter(
+    oauthClientsImplementations,
+  ).createCaller({
+    user: { id: "u-admin", role: "admin" },
+    session: { id: "s1" },
+  });
+
+  const row = (overrides: Record<string, unknown>) => ({
+    client_id: "mcp_client_abc",
+    client_secret: null,
+    client_name: "Hand made",
+    redirect_uris: CLAUDE_CALLBACKS,
+    grant_types: ["authorization_code"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+    scope: "mcp",
+    approval_status: "approved",
+    registration_source: "admin",
+    created_at: new Date("2026-01-01T00:00:00Z"),
+    updated_at: new Date("2026-01-02T00:00:00Z"),
+    ...overrides,
+  });
+
+  it("lists a cimd row next to the others, keeping its source", async () => {
+    oauthRepoMock.listClients.mockResolvedValue([
+      row({}),
+      row({
+        client_id: "https://app.example.com/oauth/client.json",
+        client_name: "Example",
+        registration_source: "cimd",
+      }),
+      row({ client_id: "mcp_client_def", registration_source: "dcr" }),
+      row({ client_id: "mcp_client_old", registration_source: null }),
+    ]);
+
+    const listed = await admin.list();
+
+    expect(listed.clients.map((c) => c.registration_source)).toEqual([
+      "admin",
+      "cimd",
+      "dcr",
+      null,
+    ]);
+  });
+});
+
+describe("oauth-clients router list: policy approval provenance", () => {
+  // The repository decides `approved_by_policy` from the registration's audit
+  // marker (oauth.repo listClients). This pins that the boolean survives the
+  // serializer, the shared output schema and the router, and that nothing
+  // from the audit row rides along with it.
+  const admin = createOAuthClientsRouter(
+    oauthClientsImplementations,
+  ).createCaller({
+    user: { id: "u-admin", role: "admin" },
+    session: { id: "s1" },
+  });
+
+  const row = (overrides: Record<string, unknown>) => ({
+    client_id: "mcp_client_abc",
+    client_secret: "mcp_secret_DO_NOT_LIST",
+    client_secret_salt: "salt-DO-NOT-LIST",
+    client_name: "Example Desktop Client",
+    redirect_uris: ["http://localhost:53682/callback"],
+    grant_types: ["authorization_code"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+    scope: "mcp",
+    approval_status: "approved",
+    registration_source: "dcr",
+    approved_by: null,
+    approved_at: new Date("2026-01-01T00:00:00Z"),
+    registered_from_ip: "203.0.113.7",
+    created_at: new Date("2026-01-01T00:00:00Z"),
+    updated_at: new Date("2026-01-02T00:00:00Z"),
+    ...overrides,
+  });
+
+  it("carries the repository's boolean to the wire, false when absent, and nothing else from the audit row", async () => {
+    oauthRepoMock.listClients.mockResolvedValue([
+      row({ client_id: "mcp_client_policy", approved_by_policy: true }),
+      row({ client_id: "mcp_client_unconfirmed", approved_by_policy: false }),
+      row({ client_id: "mcp_client_older_repo" }),
+      row({
+        client_id: "mcp_client_with_audit_junk",
+        approved_by_policy: true,
+        detail: { auto_approval: { entry_id: "desktop" } },
+        policy_marker: true,
+      }),
+    ]);
+
+    const listed = await admin.list();
+
+    expect(
+      listed.clients.map((c) => [c.client_id, c.approved_by_policy]),
+    ).toEqual([
+      ["mcp_client_policy", true],
+      ["mcp_client_unconfirmed", false],
+      ["mcp_client_older_repo", false],
+      ["mcp_client_with_audit_junk", true],
+    ]);
+    const wire = JSON.stringify(listed);
+    expect(wire).not.toContain("DO_NOT_LIST");
+    expect(wire).not.toContain("DO-NOT-LIST");
+    expect(wire).not.toContain('"detail"');
+    expect(wire).not.toContain("auto_approval");
+    expect(wire).not.toContain("policy_marker");
   });
 });

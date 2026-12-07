@@ -2,6 +2,7 @@ import { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { NamespaceToolPolicy } from "@repo/zod-types";
 import { and, eq } from "drizzle-orm";
 
+import { describeDbError } from "@/lib/db-error-summary";
 import logger from "@/utils/logger";
 
 import { db } from "../../../db/index";
@@ -16,7 +17,10 @@ import {
   ListToolsMiddleware,
   MetaMCPHandlerContext,
 } from "./functional-middleware";
-import { findNamespaceServerUuidsByName } from "./namespace-server-lookup";
+import {
+  findNamespaceServerUuidsByName,
+  type NamespaceMountScope,
+} from "./namespace-server-lookup";
 
 /**
  * Configuration for the filter middleware
@@ -25,11 +29,31 @@ export interface FilterToolsConfig {
   cacheEnabled?: boolean;
   cacheTTL?: number; // milliseconds
   customErrorMessage?: (toolName: string, reason: string) => string;
+  /**
+   * Judge tools against INACTIVE mounts as well as ACTIVE ones. Only the admin
+   * Inspector's explicit include-inactive mode sets this (`createServer`'s
+   * `includeInactiveServers`, which its listing also honours); every public
+   * chain leaves it false, so a server whose mount is INACTIVE in the
+   * namespace is not a candidate and its tools are refused. The mount read is
+   * uncached (namespace-server-lookup.ts).
+   */
+  includeInactiveMounts?: boolean;
 }
+
+const mountScopeFor = (config: FilterToolsConfig): NamespaceMountScope =>
+  config.includeInactiveMounts === true ? "any" : "active";
 
 /** The routing handler may use only the servers this call's filter judged. */
 export interface ToolFilterCallContext extends MetaMCPHandlerContext {
   allowedToolServerUuids?: readonly string[];
+  /**
+   * The namespace tool policy this call was judged under. The routing handler
+   * routes a tool with no mapping row through its prefix-matched server only
+   * under `allow_all` (tool-call-routing.ts), so it reads the same policy the
+   * verdict used rather than reading it again. Absent when no filter ran, and
+   * the handler then never widens.
+   */
+  toolPolicy?: NamespaceToolPolicy;
 }
 
 /**
@@ -320,7 +344,8 @@ async function getToolStatus(
 async function filterActiveTools(
   tools: Tool[],
   namespaceUuid: string,
-  useCache: boolean = true,
+  useCache: boolean,
+  mountScope: NamespaceMountScope,
 ): Promise<Tool[]> {
   if (!tools || tools.length === 0) {
     return tools;
@@ -334,7 +359,7 @@ async function filterActiveTools(
     // can be judged, so none is served.
     logger.error(
       `Error reading the tool policy of namespace ${namespaceUuid}; serving no tools:`,
-      error,
+      describeDbError(error),
     );
     return [];
   }
@@ -346,16 +371,24 @@ async function filterActiveTools(
   const serversFor = (serverName: string): Promise<string[]> => {
     let lookup = serverLookups.get(serverName);
     if (!lookup) {
-      lookup = findNamespaceServerUuidsByName(namespaceUuid, serverName);
+      lookup = findNamespaceServerUuidsByName(
+        namespaceUuid,
+        serverName,
+        mountScope,
+      );
       serverLookups.set(serverName, lookup);
     }
     return lookup;
   };
 
-  const activeTools: Tool[] = [];
+  // Which input tools are served, by position. Appending to the output as
+  // lookups finished made the listing's order the order the database answered,
+  // which changes from call to call (issue #278); the output is filtered from
+  // the input afterwards, so it keeps the input order.
+  const served = new Array<boolean>(tools.length).fill(false);
 
   await Promise.allSettled(
-    tools.map(async (tool) => {
+    tools.map(async (tool, index) => {
       try {
         const parsed = parseToolName(tool.name);
         if (!parsed) {
@@ -363,7 +396,7 @@ async function filterActiveTools(
           // it. `allow_all` includes it unchanged, as before; `allowlist`
           // reads "no row" as INACTIVE, so it is excluded.
           if (policy === "allow_all") {
-            activeTools.push(tool);
+            served[index] = true;
           }
           return;
         }
@@ -382,10 +415,13 @@ async function filterActiveTools(
         );
 
         if (verdict.served) {
-          activeTools.push(tool);
+          served[index] = true;
         }
       } catch (error) {
-        logger.error(`Error checking tool status for ${tool.name}:`, error);
+        logger.error(
+          `Error checking tool status for ${tool.name}:`,
+          describeDbError(error),
+        );
         // FAIL CLOSED (operator decision 2026-09-02): a DB error must not
         // silently re-enable a disabled tool, so exclude it rather than
         // include. Was fail-open (include on error).
@@ -393,7 +429,7 @@ async function filterActiveTools(
     }),
   );
 
-  return activeTools;
+  return tools.filter((_, index) => served[index]);
 }
 
 /**
@@ -402,11 +438,13 @@ async function filterActiveTools(
 async function isToolAllowed(
   toolName: string,
   namespaceUuid: string,
-  useCache: boolean = true,
+  useCache: boolean,
+  mountScope: NamespaceMountScope,
 ): Promise<{
   allowed: boolean;
   reason?: string;
   serverUuids?: string[];
+  policy?: NamespaceToolPolicy;
 }> {
   try {
     const policy = await getNamespaceToolPolicy(namespaceUuid, useCache);
@@ -417,7 +455,7 @@ async function isToolAllowed(
       // `allow_all` lets it through to the handler as before (which rejects
       // the format); `allowlist` refuses it here.
       return policy === "allow_all"
-        ? { allowed: true }
+        ? { allowed: true, policy }
         : { allowed: false, reason: NOT_ALLOWLISTED_REASON };
     }
 
@@ -426,9 +464,14 @@ async function isToolAllowed(
     // check entirely and let the call through. judgeParsedTool denies
     // instead, so the call side agrees with the list side and the
     // access-group gate on failure direction.
+    // Under the public `active` scope a mount switched to INACTIVE is not a
+    // candidate, so the call is refused here and the proxy drops any route a
+    // live session still holds to that server (metamcp-proxy.ts). A failed
+    // read throws into the catch below: refused, no backend call.
     const serverUuids = await findNamespaceServerUuidsByName(
       namespaceUuid,
       parsed.serverName,
+      mountScope,
     );
     const verdict = await judgeParsedTool(
       namespaceUuid,
@@ -439,12 +482,12 @@ async function isToolAllowed(
     );
 
     return verdict.served
-      ? { allowed: true, serverUuids }
+      ? { allowed: true, serverUuids, policy }
       : { allowed: false, reason: verdict.reason };
   } catch (error) {
     logger.error(
       `Error checking if tool ${toolName} is allowed in namespace ${namespaceUuid}:`,
-      error,
+      describeDbError(error),
     );
     // FAIL CLOSED (operator decision 2026-09-02): deny on error rather than
     // allow, so a DB blip cannot let a call through to a tool that may be
@@ -463,6 +506,7 @@ export function createFilterListToolsMiddleware(
   config: FilterToolsConfig = {},
 ): ListToolsMiddleware {
   const useCache = config.cacheEnabled ?? true;
+  const mountScope = mountScopeFor(config);
 
   return (handler) => {
     return async (request, context) => {
@@ -475,6 +519,7 @@ export function createFilterListToolsMiddleware(
           response.tools,
           context.namespaceUuid,
           useCache,
+          mountScope,
         );
 
         return {
@@ -502,6 +547,7 @@ export function createFilterCallToolMiddleware(
   config: FilterToolsConfig = {},
 ): CallToolMiddleware {
   const useCache = config.cacheEnabled ?? true;
+  const mountScope = mountScopeFor(config);
   const customErrorMessage =
     config.customErrorMessage ??
     ((toolName: string, reason: string) =>
@@ -514,10 +560,11 @@ export function createFilterCallToolMiddleware(
       // The server is resolved from the tool name's prefix among the servers
       // mounted in THIS namespace (namespace-server-lookup.ts), never by name
       // across the whole estate.
-      const { allowed, reason, serverUuids } = await isToolAllowed(
+      const { allowed, reason, serverUuids, policy } = await isToolAllowed(
         toolName,
         context.namespaceUuid,
         useCache,
+        mountScope,
       );
 
       if (!allowed) {
@@ -539,6 +586,7 @@ export function createFilterCallToolMiddleware(
       const callContext: ToolFilterCallContext = {
         ...context,
         allowedToolServerUuids: serverUuids,
+        toolPolicy: policy,
       };
       return handler(request, callContext);
     };

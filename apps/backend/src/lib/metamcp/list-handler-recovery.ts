@@ -2,6 +2,10 @@ import { ServerParameters } from "@repo/zod-types";
 
 import logger from "@/utils/logger";
 
+import {
+  backendErrorTextForLogging,
+  classifyBackendAuthRejection,
+} from "./backend-auth-rejection";
 import { ConnectedClient } from "./client";
 import { isRecoverableBackendError } from "./session-error";
 
@@ -43,15 +47,16 @@ export interface RequestWithSessionRecoveryOptions<T> {
   attempt: (session: ConnectedClient) => Promise<T>;
   /**
    * Called when recovery swapped in a fresh session — re-register
-   * list_changed subscribers, repoint tool/prompt/resource maps, etc.
+   * list_changed subscribers, repoint tool routes, etc.
    */
   onFreshSession?: (session: ConnectedClient) => void;
 }
 
 /**
  * Invalidate-and-retry-once recovery cascade for the per-server fetch
- * inside the aggregate list handlers (tools/list, prompts/list,
- * resources/list, resources/templates/list).
+ * inside the aggregate tools/list handler. (The prompts and resources
+ * listings used it too until the gateway stopped relaying them; it now
+ * answers those itself, see metamcp-proxy.ts.)
  *
  * `tools/call` and the dynamic-find path in `metamcp-proxy.ts` have had
  * this cascade since PR #13/#16; the OpenAPI bridge since its own
@@ -76,14 +81,19 @@ export async function requestWithSessionRecovery<T>(
   try {
     return await opts.attempt(opts.session);
   } catch (error) {
-    if (!isRecoverableBackendError(error)) {
+    // An HTTP refusal answers this request. Its body can quote the legacy
+    // session/transport-loss markers without proving the connection is dead.
+    if (
+      classifyBackendAuthRejection(error) ||
+      !isRecoverableBackendError(error)
+    ) {
       throw error;
     }
 
     logger.warn(
-      `Backend connection lost for server ${opts.serverUuid} (${opts.serverName}) on ${opts.operation}; invalidating pool and retrying once. (envelope: ${
-        error instanceof Error ? error.message : String(error)
-      })`,
+      `Backend connection lost for server ${opts.serverUuid} (${opts.serverName}) on ${opts.operation}; invalidating pool and retrying once. (envelope: ${backendErrorTextForLogging(
+        error,
+      )})`,
     );
 
     await opts.pool.invalidateServerConnection(opts.sessionId, opts.serverUuid);
